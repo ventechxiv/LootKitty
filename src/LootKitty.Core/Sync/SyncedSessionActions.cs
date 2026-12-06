@@ -71,6 +71,14 @@ public sealed class SyncedSessionActions(SyncSession sync) : ISessionActions
     public OperationResult TransferHost(string memberId) =>
         HostOnly(Ops.HostTransfer, new JsonObject { ["memberId"] = memberId }, "hand over hosting");
 
+    public OperationResult RecordLostKittyIncident(LostKitty.LostKittyIncident i) => !sync.IsHost
+        ? OperationResult.Fail("Only the host records Lost Kitty statistics.")
+        : sync.Send(Ops.LostKittyIncident, new JsonObject
+        {
+            ["key"] = i.MemberKey, ["name"] = i.Name, ["kind"] = i.Kind.ToString(), ["revision"] = i.DestinationRevision,
+            ["delaySeconds"] = Math.Round(i.Delay.TotalSeconds),
+        });
+
     /// <summary>Host: ends the session for everyone. Others: leave it (it goes on without them).</summary>
     public OperationResult End() => sync.IsHost
         ? sync.Send(Ops.SessionEnd, [])

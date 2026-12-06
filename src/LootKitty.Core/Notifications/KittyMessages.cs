@@ -26,6 +26,28 @@ public static class KittyMessages
     public static string QueueFinished(bool playful) => playful
         ? "The treasure train has reached the end of the line. Add more maps to keep rolling!"
         : "No more maps in the queue.";
+
+    // ---- Lost Kitty (shown only to the player concerned, or on the panel) ----
+
+    public static string YouSeemLost(bool playful, string zone) => playful
+        ? $"Psst, kitty! The party is waiting in {zone}. Kitty Express can take you there."
+        : $"The party is in {zone}. Use Kitty Express to travel there.";
+
+    public static string YouSeemInWrongInstance(bool playful, int instance) => playful
+        ? $"Right zone, wrong instance, kitty! The party is in instance {instance}."
+        : $"The party is in instance {instance} of this zone.";
+
+    public static string Nudge(bool playful, string from, string zone) => playful
+        ? $"{from} is calling the kitties home: the party is in {zone}!"
+        : $"Reminder from {from}: the party is in {zone}.";
+
+    public static string Reunion(bool playful, string name) => playful
+        ? $"{name} found the way back. Lost kitty reunited!"
+        : $"{name} reached the destination.";
+
+    public static string LostKittyOfTheNight(string name, int incidents) => incidents == 1
+        ? $"Lost Kitty of the Night: {name} (1 wrong turn)"
+        : $"Lost Kitty of the Night: {name} ({incidents} wrong turns)";
 }
 
 /// <summary>Allows each notice key at most once per <paramref name="cooldown"/>, so nothing spams the chat log.</summary>

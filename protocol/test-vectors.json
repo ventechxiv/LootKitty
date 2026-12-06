@@ -49,9 +49,21 @@
       { "name": "member ends session", "actor": "m2", "op": "session.end", "args": {}, "expect": "forbidden" },
       { "name": "host ends session", "actor": "m1", "op": "session.end", "args": {}, "expect": "ok" },
       { "name": "client sends relay-only op", "actor": "m1", "op": "member.join", "args": { "memberId": "m4", "name": "X", "world": "Y" }, "expect": "forbidden" },
-      { "name": "unknown op", "actor": "m1", "op": "door.vote", "args": {}, "expect": "invalid" }
+      { "name": "unknown op", "actor": "m1", "op": "door.vote", "args": {}, "expect": "invalid" },
+      { "name": "host records a lost kitty", "actor": "m1", "op": "lostkitty.incident", "args": { "key": "Zoey@Lamia", "name": "Zoey", "kind": "WrongZone", "revision": 3, "delaySeconds": 200 }, "expect": "ok" },
+      { "name": "member records a lost kitty", "actor": "m2", "op": "lostkitty.incident", "args": { "key": "Lily@Faerie", "name": "Lily", "kind": "WrongZone", "revision": 3, "delaySeconds": 200 }, "expect": "forbidden" },
+      { "name": "unknown incident kind", "actor": "m1", "op": "lostkitty.incident", "args": { "key": "Zoey@Lamia", "name": "Zoey", "kind": "Teleported", "revision": 3, "delaySeconds": 200 }, "expect": "invalid" },
+      { "name": "incident with negative revision", "actor": "m1", "op": "lostkitty.incident", "args": { "key": "Zoey@Lamia", "name": "Zoey", "kind": "Reunion", "revision": -1, "delaySeconds": 200 }, "expect": "invalid" }
     ]
   },
+  "status": [
+    { "name": "full report", "input": { "territory": 1191, "instance": 2, "distance": "Near", "flags": ["Teleporting", "Casting"], "tracked": true, "stats": false },
+      "expect": { "territory": 1191, "instance": 2, "distance": "Near", "flags": ["Teleporting", "Casting"], "tracked": true, "stats": false } },
+    { "name": "zone not shared, defaults filled in", "input": { "territory": null, "instance": null, "flags": [] },
+      "expect": { "territory": null, "instance": null, "distance": "Unknown", "flags": [], "tracked": true, "stats": true } },
+    { "name": "unknown flags, distance and fields dropped", "input": { "territory": 129, "instance": 0, "distance": "Orbit", "flags": ["Loading", "Dancing"], "position": [1, 2, 3] },
+      "expect": { "territory": 129, "instance": 0, "distance": "Unknown", "flags": ["Loading"], "tracked": true, "stats": true } }
+  ],
   "apply": [
     {
       "name": "join, import, add, advance",

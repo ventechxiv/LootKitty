@@ -65,4 +65,5 @@ public static class Ops
     public const string MemberJoin = "member.join";
     public const string MemberLeave = "member.leave";
     public const string HostChange = "host.change";
+    public const string LostKittyIncident = "lostkitty.incident";
 }

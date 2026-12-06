@@ -25,7 +25,7 @@ internal sealed class FakeRelay
     private static readonly HashSet<string> ClientOps =
     [
         Ops.SessionImport, Ops.SessionEnd, Ops.MapAdd, Ops.MapRemove, Ops.MapMove, Ops.MapStatus, Ops.MapLocation, Ops.QueueMode,
-        Ops.QueueAdvance, Ops.StateSet, Ops.ParticipantAdd, Ops.ParticipantRemove, Ops.ParticipantMove, Ops.HostTransfer, Ops.MemberLeave,
+        Ops.QueueAdvance, Ops.StateSet, Ops.ParticipantAdd, Ops.ParticipantRemove, Ops.ParticipantMove, Ops.HostTransfer, Ops.MemberLeave, Ops.LostKittyIncident,
     ];
 
     private readonly List<JsonObject> log = [];
@@ -86,6 +86,9 @@ internal sealed class FakeRelay
                 return args["memberId"]?.GetValue<string>() == actor ? null : "forbidden";
             case Ops.HostTransfer:
                 return !host ? "forbidden" : Active.Any(m => m.Id == args["memberId"]?.GetValue<string>()) ? null : "invalid";
+            case Ops.LostKittyIncident:
+                return !host ? "forbidden"
+                    : args["kind"]?.GetValue<string>() is "WrongZone" or "WrongInstance" or "Reunion" && args["revision"]?.GetValue<int>() >= 0 ? null : "invalid";
         }
         return "invalid";
     }
@@ -117,6 +120,21 @@ internal sealed class FakeRelay
                 foreach (var e in log.Where(e => e["seq"]!.GetValue<long>() > after)) link.Send(e.ToJsonString());
                 break;
             case "command": Command(link, o); break;
+            case "status":
+            {
+                // Simplified: no cleaning or rate limit (relay/test covers those).
+                var frame = new JsonObject { ["type"] = "status", ["memberId"] = link.MemberId, ["status"] = o["status"]!.DeepClone(), ["utc"] = Now.ToString("O") }.ToJsonString();
+                foreach (var m in Active.ToList()) if (m.Link is { Open: true } l && l != link) l.Send(frame);
+                break;
+            }
+            case "nudge":
+            {
+                var to = o["to"]?.GetValue<string>();
+                if (link.MemberId != HostId) { link.Send(Error(null, "forbidden", "Only the host can send reminders")); break; }
+                if (Active.FirstOrDefault(m => m.Id == to)?.Link is { Open: true } target)
+                    target.Send(new JsonObject { ["type"] = "nudge", ["from"] = link.MemberId, ["utc"] = Now.ToString("O") }.ToJsonString());
+                break;
+            }
         }
     }
 

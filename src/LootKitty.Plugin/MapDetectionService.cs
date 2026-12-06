@@ -29,7 +29,9 @@ internal sealed class MapDetectionService : IDisposable
     // Rank of the deciphered map already handled this holding; cleared when the key item goes away (map used or
     // discarded). Stops a removed or skipped map from being added back every second.
     private uint handledRank;
-    private Guid handledSession;
+    // The session object the above applies to. Compared by reference, not id: a shared session keeps the id of the
+    // local session it came from, but it is a new queue that has never seen the map.
+    private object? handledData;
 
     public MapDetectionService(IFramework framework, IClientState clientState, ICondition condition, IChatGui chat,
         SessionController sessions, TreasureCatalog catalog, LootKittySettings settings, DebugLog log)
@@ -65,8 +67,8 @@ internal sealed class MapDetectionService : IDisposable
         try
         {
             var rank = HeldMapReader.Read(catalog);
-            if (rank is null || rank.RankId != handledRank || engine.Data.SessionId != handledSession) handledRank = 0;
-            handledSession = engine.Data.SessionId;
+            if (rank is null || rank.RankId != handledRank || !ReferenceEquals(engine.Data, handledData)) handledRank = 0;
+            handledData = engine.Data;
             if (rank is null)
             {
                 Status = "No deciphered map held.";

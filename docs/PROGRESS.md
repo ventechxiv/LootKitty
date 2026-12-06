@@ -163,10 +163,39 @@ Owner's request: in a party, starting a session should just be multiplayer, with
 4. Both reload the plugin: both reconnect to the same session, no notice again.
 5. End for everyone, then start again: the party member joins the new session by themselves.
 
+### Fixed after testing (2026-12-06)
+- A map already held when a session was started in a party wasn't added: it went into the short-lived local session, the shared session was copied before that, and detection thought it had already handled it (same session id). Now the shared copy is taken when the relay answers, and detection resets per session object.
+
 ### Known limitations
 - Cross-world parties: the Dalamud party list may be empty for them, so the automatic part may not trigger; the code still works. Needs an in-game check.
 - If two players in the party press Start at the same moment, two sessions can exist; the second can't register for the party (its Dashboard says so).
 - A player who leaves a party session (or says "Not now") is not pulled back into that same session automatically.
 
+## Phase 4 — Lost Kitty (built 2026-12-06; relay redeployed 2026-12-06; in-game check pending)
+
+### Done
+- Core `LostKitty/LostKittyTracker.cs`: per-player travel status (Ready, Preparing to travel, Teleporting, Loading, In the right zone, On the way, At the treasure, Wrong zone, Wrong instance, Still inside a dungeon, Busy, Disconnected, Location unknown, No recent update) with the colour scale (green/blue/yellow/orange/red/gray, always with a label).
+- Conservative rules: lost only while the session is Traveling or Gathering at treasure; grace 180 s (wrong zone) / 120 s (wrong instance) counted from the destination change or the start of travel, and restarted after loading, teleporting, casting, combat, cutscenes, duties, crafting/gathering/events, a previous treasure dungeon, a disconnect or a status older than 150 s. Wrong instance needs at least two players reporting an instance (majority, ties go to the host).
+- Arrival counter: "Kitties at the treasure X/N · in <zone> Y/N" (at the treasure = within 25 yalms; needs distance sharing or the game's own position in your zone).
+- Protocol: `status` (relayed, never stored, latest per member kept with the socket so late joiners get it; ≤ 1 per 2 s), `nudge` (host → one member, once a minute), logged op `lostkitty.incident` (host only, one per player/destination/kind). Privacy: zone/instance only with "Share my zone", a distance bucket only with "Share my distance", never a position.
+- Plugin `LostKittyService`: reads the player (territory, instance, conditions, Teleport/Return cast found by name in the Action sheet), reports on change (≥ 5 s) plus every 60 s, uses the game's party list for players without LootKitty, records incidents (host) unless the player turned statistics off, local chat notice when you're lost and when the host reminds you.
+- Party / Lost Kitty tab: travel table, Remind button (host, lost players with LootKitty), help box for a lost player (where to go + the Kitty Express teleport/flag/open map buttons, each a click), "Lost Kitty of the Night". Dashboard warning when you're lost. Kitty Express shows the new arrival counter.
+- Tests: relay 68 (status cleaning, rate limit, late joiners, nudge rules, incident permissions); C# 193 (tracker rules, deferrals, grace, instance, reunions, stats, status sync, reporter timing, shared vectors).
+
+### To do by the owner
+- Done 2026-12-06: relay redeployed; the 8-client end-to-end test (now with status, reminder and incident) passed against it.
+
+### In-game checks (two players with this build, in a party, Lost Kitty on)
+1. Start a map: both see each other as "Preparing to travel", then "In the right zone"/"On the way" after teleporting. Teleporting and loading show as such, never as lost.
+2. One player stays in another zone for more than 3 minutes: red "Wrong zone" with a timer on both screens; that player gets one chat notice and the help box on the Party tab. Host clicks Remind: the player gets the reminder in chat.
+3. That player travels over: "Lost kitty reunited" (playful messages), and "Lost Kitty of the Night" appears.
+4. Both in the zone but different instances (an instanced zone): orange "Wrong instance", red after 2 minutes. (Needs 3 players to have a majority, or the host's instance wins a 1–1 tie.)
+5. Turn off "Share my zone": the other player sees you as "Location unknown", never lost. Turn on "Share my distance": "At the treasure" works for you on their screen.
+6. Debug window, Capability: "Travel actions (Teleport/Return): …" lists the action ids found.
+
+### Known limitations
+- Instance comes only from LootKitty reports; players without LootKitty can't be in the "wrong instance", and their busy states aren't known (they get the plain grace period).
+- A teleport is recognised by the cast (Teleport/Return by English name in the Action sheet); other ways of travel (Aethernet, mounts, NPCs) count as loading/moving and get the normal grace period.
+
 ## Pending
-- Phase 4 — Lost Kitty. Phase 5 — Door Democracy, Lucky/Unlucky. Phase 6 — loot, Universalis, profit, leaderboards, recap. Phase 7 — overlay, notifications, polish, packaging.
+- Phase 5 — Door Democracy, Lucky/Unlucky. Phase 6 — loot, Universalis, profit, leaderboards, recap. Phase 7 — overlay, notifications, polish, packaging.

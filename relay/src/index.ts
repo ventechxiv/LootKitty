@@ -1,6 +1,6 @@
 // LootKitty relay: Worker entry point and the Durable Object, one per session (docs/protocol.md).
 import { DurableObject } from "cloudflare:workers";
-import { Conn, Room } from "./room";
+import { Conn, Room, StatusRecord } from "./room";
 import { newCode, normalizeCode } from "./rules";
 import { DirectoryEntry, DirectoryStore, isHash, PartyDirectory } from "./directory";
 import { SqlStore } from "./store";
@@ -52,6 +52,8 @@ export default {
 
 interface Attachment {
   memberId: string | null;
+  /** Last travel status (Lost Kitty). Attachments are limited to 2 KiB; a status is under 300 bytes. */
+  status?: StatusRecord | null;
 }
 
 export class SessionRoom extends DurableObject<Env> {
@@ -146,11 +148,16 @@ export class SessionRoom extends DurableObject<Env> {
   private conn(ws: WebSocket): Conn {
     let c = this.conns.get(ws);
     if (!c) {
+      const attachment = () => (ws.deserializeAttachment() as Attachment | null) ?? { memberId: null };
       c = {
         get memberId() {
-          return (ws.deserializeAttachment() as Attachment | null)?.memberId ?? null;
+          return attachment().memberId ?? null;
         },
-        setMember: (id) => ws.serializeAttachment({ memberId: id } satisfies Attachment),
+        setMember: (id) => ws.serializeAttachment({ ...attachment(), memberId: id } satisfies Attachment),
+        get status() {
+          return attachment().status ?? null;
+        },
+        setStatus: (s) => ws.serializeAttachment({ ...attachment(), status: s } satisfies Attachment),
         send: (text) => {
           try {
             ws.send(text);

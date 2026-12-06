@@ -147,8 +147,7 @@ internal sealed class SessionController : IDisposable
     public void CreateMultiplayer(string name)
     {
         if (!CanGoOnline(out var baseUri)) return;
-        var snapshot = localEngine is { IsActive: true } local ? SessionSnapshot.From(local.Data) : null;
-        var sessionName = snapshot?.Name ?? (string.IsNullOrWhiteSpace(name) ? "Map night" : name.Trim());
+        var sessionName = localEngine is { IsActive: true } running ? running.Data.Name : string.IsNullOrWhiteSpace(name) ? "Map night" : name.Trim();
         Busy = true;
         LastMessage = "Creating multiplayer session…";
         Task.Run(async () =>
@@ -156,7 +155,7 @@ internal sealed class SessionController : IDisposable
             try
             {
                 var created = await RelayApi.CreateSessionAsync(Http, baseUri, sessionName, CancellationToken.None).ConfigureAwait(false);
-                onFramework.Enqueue(() => OnCreated(created, snapshot, sessionName));
+                onFramework.Enqueue(() => OnCreated(created, sessionName));
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
             {
@@ -170,10 +169,12 @@ internal sealed class SessionController : IDisposable
         });
     }
 
-    private void OnCreated(CreatedSession created, SessionSnapshot? snapshot, string name)
+    private void OnCreated(CreatedSession created, string name)
     {
         Busy = false;
         if (Sync is not null) return;
+        // Taken now, not when Create was pressed: anything added meanwhile (e.g. the held map, detected within a second) is shared too.
+        var snapshot = localEngine is { IsActive: true } local ? SessionSnapshot.From(local.Data) : null;
         snapshot ??= SessionSnapshot.From(new SessionData
         {
             Name = name, StartedUtc = DateTimeOffset.UtcNow, State = SessionState.Preparing,

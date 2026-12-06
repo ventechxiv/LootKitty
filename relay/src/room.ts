@@ -1,7 +1,7 @@
 // One multiplayer session: orders commands into an event log, checks permissions, keeps members and the host.
 // No Cloudflare APIs here, so it runs in plain unit tests; the Durable Object (do.ts) supplies storage and sockets.
 
-import { activeMembers, check, ErrorCode, MAX_PLAYERS, MemberInfo, playerCount, RoomView } from "./rules";
+import { activeMembers, check, cleanStatus, ErrorCode, MAX_PLAYERS, MemberInfo, playerCount, RoomView, TravelStatus } from "./rules";
 
 export const MAX_FRAME = 16 * 1024;
 export const MAX_IMPORT_FRAME = 64 * 1024;
@@ -10,6 +10,16 @@ export const HOST_GRACE_MS = 60_000;
 export const IDLE_DELETE_MS = 12 * 60 * 60 * 1000;
 export const RATE_WINDOW_MS = 10_000;
 export const RATE_MAX = 20;
+/** Travel status reports: at most one per this many ms per connection; extra ones are dropped (the next one replaces them anyway). */
+export const STATUS_MIN_MS = 2_000;
+/** The host may remind the same member at most once per this many ms. */
+export const NUDGE_MIN_MS = 60_000;
+
+/** Last travel status of a connection, kept with the socket (it survives hibernation, never written to storage). */
+export interface StatusRecord {
+  status: TravelStatus;
+  utc: number;
+}
 
 export interface Member extends MemberInfo {
   tokenHash: string;
@@ -59,6 +69,8 @@ export interface Store {
 export interface Conn {
   memberId: string | null;
   setMember(id: string): void;
+  status: StatusRecord | null;
+  setStatus(s: StatusRecord): void;
   send(text: string): void;
   close(code: number, reason: string): void;
 }
@@ -78,6 +90,7 @@ export class Room implements RoomView {
   mapOwners: Map<string, string>;
   manualPlayers: string[];
   private readonly rate = new WeakMap<Conn, number[]>();
+  private readonly lastNudge = new Map<string, number>();
 
   constructor(private readonly store: Store, private readonly env: Env) {
     this.meta = store.loadMeta();
@@ -133,6 +146,10 @@ export class Room implements RoomView {
         if (!conn.memberId) return this.error(conn, null, "invalid", "Say hello first");
         for (const e of this.store.eventsAfter(Number(msg.lastSeq) || 0)) conn.send(this.eventFrame(e));
         return;
+      case "status":
+        return this.status(conn, msg);
+      case "nudge":
+        return this.nudge(conn, msg);
       case "command":
         if (size > MAX_FRAME && msg.op !== "session.import") return this.error(conn, str(msg.commandId), "too_large", "Message too large");
         return this.command(conn, msg);
@@ -257,6 +274,41 @@ export class Room implements RoomView {
     }));
     for (const e of newEvents) this.broadcast(e, conn);
     this.presence();
+    // Where everyone else is right now (statuses are not in the log).
+    for (const c of this.env.connections()) {
+      if (c !== conn && c.memberId && c.memberId !== member.memberId && c.status) conn.send(this.statusFrame(c.memberId, c.status));
+    }
+  }
+
+  // ---- Lost Kitty: travel status and reminders (not logged) --------------------------------------------------------
+
+  private status(conn: Conn, msg: Record<string, unknown>): void {
+    if (!conn.memberId) return this.error(conn, null, "invalid", "Say hello first");
+    const status = cleanStatus(msg.status);
+    if (!status) return this.error(conn, null, "invalid", "Malformed status");
+    const now = this.env.now();
+    if (conn.status && now - conn.status.utc < STATUS_MIN_MS) return;
+    const record = { status, utc: now };
+    conn.setStatus(record);
+    const text = this.statusFrame(conn.memberId, record);
+    for (const c of this.env.connections()) if (c !== conn && c.memberId && c.memberId !== conn.memberId) c.send(text);
+  }
+
+  private nudge(conn: Conn, msg: Record<string, unknown>): void {
+    const actor = conn.memberId;
+    if (!actor) return this.error(conn, null, "invalid", "Say hello first");
+    if (actor !== this.meta!.hostId) return this.error(conn, null, "forbidden", "Only the host can send reminders");
+    const to = str(msg.to);
+    if (!to || to === actor || !activeMembers(this).some((m) => m.memberId === to)) return this.error(conn, null, "invalid", "Not a member");
+    const now = this.env.now();
+    if (now - (this.lastNudge.get(to) ?? -Infinity) < NUDGE_MIN_MS) return this.error(conn, null, "rate_limited", "Reminded recently; wait a minute");
+    this.lastNudge.set(to, now);
+    const text = JSON.stringify({ type: "nudge", from: actor, utc: iso(now) });
+    for (const c of this.env.connections()) if (c.memberId === to) c.send(text);
+  }
+
+  private statusFrame(memberId: string, r: StatusRecord): string {
+    return JSON.stringify({ type: "status", memberId, status: r.status, utc: iso(r.utc) });
   }
 
   // ---- commands ----------------------------------------------------------------------------------------------------

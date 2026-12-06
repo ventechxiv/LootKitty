@@ -26,6 +26,8 @@ public interface ISessionActions
     OperationResult RemoveParticipant(string key);
     OperationResult MoveParticipant(int from, int to);
     OperationResult End();
+    /// <summary>Host only in a multiplayer session (one copy of the statistics); others get a quiet failure.</summary>
+    OperationResult RecordLostKittyIncident(LostKitty.LostKittyIncident incident);
 }
 
 public sealed class LocalSessionActions(SessionEngine engine, Func<string> actor) : ISessionActions
@@ -59,4 +61,7 @@ public sealed class LocalSessionActions(SessionEngine engine, Func<string> actor
     public OperationResult RemoveParticipant(string key) => engine.RemoveParticipant(key, actor());
     public OperationResult MoveParticipant(int from, int to) => engine.MoveParticipant(from, to, actor());
     public OperationResult End() => engine.End(actor());
+
+    public OperationResult RecordLostKittyIncident(LostKitty.LostKittyIncident i) =>
+        engine.RecordLostKittyIncident(i.MemberKey, i.Name, i.Kind, i.DestinationRevision, i.Delay.TotalSeconds, actor());
 }

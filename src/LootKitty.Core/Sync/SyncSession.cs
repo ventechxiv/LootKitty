@@ -39,6 +39,7 @@ public sealed class SyncSession
     private bool leaving;
     private SessionSnapshot? importOnWelcome;
     private List<SyncMember> members = [];
+    private readonly Dictionary<string, (StatusReport Report, DateTimeOffset ReceivedUtc)> statuses = new(StringComparer.Ordinal);
 
     /// <param name="data">The session to continue (with <see cref="SessionData.Sync"/> set), e.g. restored from disk.</param>
     /// <param name="importOnWelcome">Host only: the local session to share once the relay accepted us.</param>
@@ -83,6 +84,12 @@ public sealed class SyncSession
 
     /// <summary>Raised after applied events or a presence change. Save the session on this.</summary>
     public event Action? Changed;
+
+    /// <summary>The host sent this player a reminder (Lost Kitty). Argument: the host's member id.</summary>
+    public event Action<string>? Nudged;
+
+    /// <summary>Other members' latest travel status, with when it arrived (local clock, so no clock skew).</summary>
+    public IReadOnlyDictionary<string, (StatusReport Report, DateTimeOffset ReceivedUtc)> Statuses => statuses;
 
     /// <summary>Errors and refusals worth telling the player about.</summary>
     public event Action<string>? Notice;
@@ -152,6 +159,8 @@ public sealed class SyncSession
                 case "event": OnEvent(ProtocolEvent.Parse(o)); break;
                 case "presence": OnPresence(o); break;
                 case "error": OnError(o); break;
+                case "status": OnStatus(o); break;
+                case "nudge": Nudged?.Invoke(o["from"]?.GetValue<string>() ?? ""); break;
                 default: log.Add(DebugCategory.Sync, "Unknown frame type"); break;
             }
         }
@@ -183,6 +192,23 @@ public sealed class SyncSession
         if (op == Ops.MemberLeave) leaving = true;
         if (Status == SyncStatus.Online) Outgoing?.Invoke(frame);
         return OperationResult.Success(Status == SyncStatus.Online ? "" : "Offline: will be sent when reconnected");
+    }
+
+    /// <summary>Sends the local player's travel status. Not queued: a status only matters now.</summary>
+    public void SendStatus(StatusReport report)
+    {
+        if (Status != SyncStatus.Online) return;
+        Write(new JsonObject { ["v"] = ProtocolJson.Version, ["type"] = "status", ["status"] = report.ToJson() });
+    }
+
+    /// <summary>Host: reminds one member where the party is.</summary>
+    public OperationResult SendNudge(string memberId)
+    {
+        if (!IsHost) return OperationResult.Fail("Only the host can send reminders.");
+        if (Status != SyncStatus.Online) return OperationResult.Fail("Offline");
+        if (memberId == MemberId) return OperationResult.Fail("That's you.");
+        Write(new JsonObject { ["v"] = ProtocolJson.Version, ["type"] = "nudge", ["to"] = memberId });
+        return OperationResult.Success();
     }
 
     // ---- Incoming ------------------------------------------------------------------------------------------------
@@ -284,9 +310,19 @@ public sealed class SyncSession
         if (e.Op == Ops.MemberLeave && e.Args["memberId"]?.GetValue<string>() == Info.MemberId) Close("You left the session");
     }
 
+    private void OnStatus(JsonObject o)
+    {
+        var id = o["memberId"]?.GetValue<string>();
+        var report = StatusReport.Parse(o["status"] as JsonObject);
+        if (id is null || report is null || id == MemberId) return;
+        statuses[id] = (report, time.GetUtcNow());
+        Changed?.Invoke();
+    }
+
     private void OnPresence(JsonObject o)
     {
         ReadMembers(o["members"] as JsonArray);
+        foreach (var gone in statuses.Keys.Where(k => members.All(m => m.MemberId != k)).ToList()) statuses.Remove(gone);
         Changed?.Invoke();
     }
 

@@ -55,9 +55,13 @@ public sealed class SessionData
     public SyncInfo? Sync { get; set; }
     /// <summary>True once the host shared the session (<c>session.import</c>); before that a joined session is empty.</summary>
     public bool Imported { get; set; }
+    /// <summary>Lost Kitty statistics: wrong turns and reunions, one per (player, destination, kind).</summary>
+    public List<LostKittyRecord> LostKittyIncidents { get; set; } = [];
 
     public TimeSpan Duration(DateTimeOffset now) => (EndedUtc ?? now) - StartedUtc;
 }
+
+public sealed record LostKittyRecord(string Key, string Name, LootKitty.Core.LostKitty.IncidentKind Kind, int Revision, DateTimeOffset Utc, double DelaySeconds);
 
 /// <summary>This client's connection to a multiplayer session. Saved with the session so a reload reconnects as the same member.</summary>
 public sealed class SyncInfo

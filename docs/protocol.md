@@ -47,12 +47,20 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
 { "v": 1, "type": "resync", "lastSeq": 41 }
 ```
 
+`status` and `nudge` (Lost Kitty, see "Travel status" below):
+```json
+{ "v": 1, "type": "status", "status": { "territory": 1191, "instance": 2, "distance": "Near", "flags": ["Teleporting"], "tracked": true, "stats": true } }
+{ "v": 1, "type": "nudge", "to": "m2" }
+```
+
 ## Relay → client
 
 - `welcome`: `{ "type": "welcome", "memberId", "token", "hostId", "session": { "sessionId", "name", "createdUtc" }, "members": [Member], "reset": bool, "events": [Event] }`.
   `events` holds every event after the client's `lastSeq`. If `reset` is true, the client discards its copy and rebuilds from `events`, which then contains the full log.
 - `event`: `{ "type": "event", "seq": 42, "commandId": "<guid or null>", "actor": "<memberId or 'relay'>", "op": "...", "args": { ... }, "utc": "2026-12-06T21:00:00.000Z" }`
 - `presence`: `{ "type": "presence", "hostId", "members": [Member] }`, where Member is `{ "memberId", "name", "world", "connected", "joinedUtc" }`. Presence is not stored and carries no `seq`.
+- `status`: `{ "type": "status", "memberId", "status": Status, "utc" }`, another member's travel status. Not stored in the log, no `seq`.
+- `nudge`: `{ "type": "nudge", "from": "<host memberId>", "utc" }`, sent only to the member the host reminded.
 - `error`: `{ "type": "error", "commandId": "<guid or null>", "code": "forbidden|invalid|rate_limited|full|not_found|taken|too_large|quota", "message": "..." }`
 
 ## Operations
@@ -76,6 +84,7 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
 | `member.join` | relay | `{ "memberId", "name", "world" }` | — |
 | `member.leave` | relay / member | `{ "memberId" }` | a member may leave themselves |
 | `host.change` | relay | `{ "memberId" }` | — |
+| `lostkitty.incident` | host | `{ "key", "name", "kind": "WrongZone|WrongInstance|Reunion", "revision", "delaySeconds" }` | host only; known kind; revision ≥ 0; delay 0–86400 s. Clients record one per (key, revision, kind) |
 
 Host migration: if the host is disconnected for 60 s while another member is connected, the relay promotes the
 connected member who joined earliest and emits `host.change`. If the host leaves (`member.leave`), the earliest-joined
@@ -91,6 +100,25 @@ Rules the relay applies to every command:
   on every client: an event that fails there changes nothing anywhere.
 
 Worked examples (event logs and the state every client derives): `apply` in `protocol/test-vectors.json`.
+
+## Travel status (Lost Kitty)
+
+Each client reports where its player is, so the party panel can show who has arrived and who took a wrong turn.
+
+- Status: `{ "territory": number|null, "instance": number|null, "distance": "Unknown|AtTreasure|Near|Far", "flags": [...], "tracked": bool, "stats": bool }`.
+  Flags: `Loading`, `Teleporting`, `Casting`, `InCombat`, `InCutscene`, `BoundByDuty`, `Occupied`, `InTreasureDungeon`.
+- Privacy: `territory`/`instance` are null unless the player shares their zone; `distance` is a bucket (≤ 25 yalms,
+  ≤ 150, farther) and only sent when the player shares position; never a position. `tracked: false`: the player opted
+  out (shown as "location unknown", never lost). `stats: false`: no incidents are recorded for them.
+- Clients send on change, at most every 5 s, plus every 60 s unchanged; the relay drops statuses that come faster than
+  one per 2 s per connection. It passes on only the fields above (unknown flags and fields are removed; vectors:
+  `status` in `protocol/test-vectors.json`) and keeps the latest one with the socket, so a member who connects later
+  gets everyone's current status right after `welcome`. Statuses are never written to storage.
+- `nudge`: host only (`forbidden`), to another active member (`invalid`), once per member per 60 s (`rate_limited`).
+- The "lost" decision is made on each client (`LostKitty/LostKittyTracker.cs`): nobody is lost while loading,
+  teleporting, casting, in combat, a cutscene or duty, still in a treasure dungeon, disconnected, with a status older than
+  150 s, or within 180 s (wrong zone) / 120 s (wrong instance) of the destination changing or travel starting; and only
+  while the session is Traveling or GatheringAtTreasure. The host records incidents with `lostkitty.incident`.
 
 ## Finding the party's session (no code)
 
@@ -109,7 +137,7 @@ All three are `POST` with a JSON body; `{partyKey}` is 64 lower-case hex charact
 
 ## Privacy
 
-Sent: character name and world, session actions (maps, queue, votes), hashes of party members' names (directory), and later (Phase 4) zone and an opted-in
-distance to the treasure. Never sent: chat, account data, other characters, movement history. Nothing is sent until the player accepts the one-time notice (or ticks "Allow
+Sent: character name and world, session actions (maps, queue, votes), hashes of party members' names (directory), and the travel status above (zone and instance
+if zone sharing is on, a distance bucket if position sharing is on). Never sent: chat, account data, other characters, movement history. Nothing is sent until the player accepts the one-time notice (or ticks "Allow
 multiplayer sessions" in Settings). Name and world are not verified by the relay; the session
 code is the access control.

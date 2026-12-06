@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import vectors from "../../protocol/test-vectors.json";
-import { check, MemberInfo, newCode, normalizeCode, RoomView } from "../src/rules";
+import { check, cleanStatus, MemberInfo, newCode, normalizeCode, RoomView } from "../src/rules";
 
 describe("shared vectors: permissions", () => {
   const room = vectors.permissions.room;
@@ -27,4 +27,10 @@ describe("shared vectors: codes", () => {
     const random = (n: number) => Uint8Array.from({ length: n }, () => (i++ * 37) % 256);
     for (let k = 0; k < 50; k++) expect(normalizeCode(newCode(random))).not.toBeNull();
   });
+});
+
+describe("shared vectors: status", () => {
+  for (const c of vectors.status) {
+    it(c.name, () => expect(cleanStatus(c.input)).toEqual(c.expect));
+  }
 });

@@ -37,6 +37,16 @@ public class SyncVectorTests
             Assert.Equal(c!["expect"]?.GetValue<string>(), RelayApi.NormalizeCode(c["input"]!.GetValue<string>()));
     }
 
+    [Fact]
+    public void Status_reports_read_like_the_relay_passes_them_on()
+    {
+        foreach (var c in Vectors.Value["status"]!.AsArray())
+        {
+            var parsed = StatusReport.Parse(c!["input"]!.AsObject())!;
+            Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(c["expect"], parsed.ToJson()), c["name"]!.GetValue<string>());
+        }
+    }
+
     [Theory]
     [MemberData(nameof(PermissionCases))]
     public void Relay_permission_rules_match_the_vectors(string name)

@@ -344,6 +344,18 @@ public sealed class SessionEngine
         return OperationResult.Success();
     }
 
+    // ---- Lost Kitty ----------------------------------------------------------------------------------------------
+
+    /// <summary>Records a wrong turn or reunion. Ignored if the same (player, destination, kind) was recorded already.</summary>
+    public OperationResult RecordLostKittyIncident(string key, string name, LostKitty.IncidentKind kind, int revision, double delaySeconds, string actor)
+    {
+        if (Data.LostKittyIncidents.Any(i => i.Key == key && i.Revision == revision && i.Kind == kind)) return OperationResult.Fail("Already recorded");
+        if (Data.LostKittyIncidents.Count >= 500) return OperationResult.Fail("Too many incidents");
+        Data.LostKittyIncidents.Add(new LostKittyRecord(key, name, kind, revision, clock.GetUtcNow(), Math.Round(delaySeconds)));
+        Record(SessionEventKind.LostKittyIncident, actor, $"{key}: {kind} ({delaySeconds:0} s)");
+        return OperationResult.Success();
+    }
+
     // ---- Events --------------------------------------------------------------------------------------------------
 
     /// <summary>Applies an event from elsewhere (Phase 3 relay). Returns whether it was new.</summary>

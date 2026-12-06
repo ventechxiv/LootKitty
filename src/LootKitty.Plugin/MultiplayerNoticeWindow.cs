@@ -38,6 +38,7 @@ internal sealed class MultiplayerNoticeWindow : Window
         ImGui.BulletText("your character name and world");
         ImGui.BulletText("what you do in the session: maps, queue, state");
         ImGui.BulletText("hashed names of your party, so only they can find the session");
+        ImGui.BulletText("for Lost Kitty: your zone and instance and whether you're loading, teleporting or busy (Settings: \"Share my zone\"); a rough distance to the treasure only if you turn on \"Share my distance\". Never your position.");
         ImGui.TextUnformatted("Nothing else, and nothing when you're not in a session. You'll only be asked once; turn it off any time in Settings.");
         ImGui.PopTextWrapPos();
         ImGui.Spacing();

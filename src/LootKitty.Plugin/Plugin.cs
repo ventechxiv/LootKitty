@@ -27,6 +27,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly KittyExpressService express;
     private readonly SessionController sessions;
     private readonly PartySessionService partySessions;
+    private readonly LostKittyService lostKitty;
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IChatGui chat, IDataManager data, IClientState clientState,
         IPlayerState playerState, IPartyList party, IAetheryteList aetherytes, IObjectTable objects, ICondition condition, IFramework framework, IPluginLog log)
@@ -60,7 +61,8 @@ public sealed class Plugin : IDalamudPlugin
         var (aetheryteData, zoneFallback) = LuminaAetheryteSource.Load(data, catalog, log);
         debugLog.Add(DebugCategory.Capability, $"Aetherytes: {aetheryteData.Count} with positions, {zoneFallback.Count} zone fallbacks");
         express = new KittyExpressService(sessions, catalog, aetheryteData, zoneFallback, settings, SaveSettings, framework, clientState, condition, aetherytes, party, chat, debugLog);
-        mainWindow = new MainWindow(sessions, catalog, repository, settings, SaveSettings, party, detection, express, partySessions);
+        lostKitty = new LostKittyService(sessions, express, settings, framework, clientState, objects, condition, party, chat, data, debugLog);
+        mainWindow = new MainWindow(sessions, catalog, repository, settings, SaveSettings, party, detection, express, partySessions, lostKitty);
         debugWindow = new DebugWindow(sessions, debugLog, probe, catalog) { IsOpen = settings.ShowDebugWindowOnStart };
         windows.AddWindow(mainWindow);
         windows.AddWindow(debugWindow);
@@ -87,6 +89,7 @@ public sealed class Plugin : IDalamudPlugin
         pi.UiBuilder.OpenConfigUi -= OpenSettings;
         windows.RemoveAllWindows();
         detection.Dispose();
+        lostKitty.Dispose();
         express.Dispose();
         partySessions.Dispose();
         sessions.Dispose();

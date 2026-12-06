@@ -134,6 +134,18 @@ public class RelayEndToEndTests
         Assert.Equal(created.Code, await RelayApi.LookupPartyAsync(Http, baseUri, partyInfo.Key, PartyDiscovery.MemberHash("Zoey", "Lamia"), ct));
         Assert.Null(await RelayApi.LookupPartyAsync(Http, baseUri, partyInfo.Key, PartyDiscovery.MemberHash("Stranger", "Lamia"), ct));
 
+        // Lost Kitty: a status reaches the others; the host's reminder reaches one member; incidents are logged.
+        var zoey = clients[1];
+        var status = new StatusReport(1191, 1, LostKitty.DistanceBucket.Near, LostKitty.TravelFlags.Teleporting, true, true);
+        zoey.Session.SendStatus(status);
+        await WaitUntil(clients, () => host.Session.Statuses.TryGetValue(zoey.Session.MemberId!, out var s) && s.Report == status, "status relayed");
+        var nudged = false;
+        zoey.Session.Nudged += _ => nudged = true;
+        Assert.True(host.Session.SendNudge(zoey.Session.MemberId!).Ok);
+        await WaitUntil(clients, () => nudged, "nudge delivered");
+        Assert.True(host.Actions.RecordLostKittyIncident(new LostKitty.LostKittyIncident("Zoey@Lamia", "Zoey", LostKitty.IncidentKind.WrongZone, 1, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(200))).Ok);
+        await WaitUntil(clients, () => clients.All(c => c.Session.Data.LostKittyIncidents.Count == 1), "incident everywhere");
+
         Assert.True(host.Actions.End().Ok);
         await WaitUntil(clients, () => clients.All(c => c.Session.Data.State == SessionState.SessionCompleted), "session ended everywhere");
         await RelayApi.UnregisterPartyAsync(Http, baseUri, partyInfo.Key, created.Code, host.Session.Info.Token!, ct);

@@ -19,6 +19,7 @@ public enum SessionEventKind
     MemberJoined,
     MemberLeft,
     HostChanged,
+    LostKittyIncident,
 }
 
 /// <summary>

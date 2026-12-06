@@ -1,4 +1,6 @@
 using System.Numerics;
+using LootKitty.Core.LostKitty;
+using LootKitty.Core.Notifications;
 using LootKitty.Core.Persistence;
 using LootKitty.Core.Queue;
 using LootKitty.Core.Sessions;
@@ -36,6 +38,8 @@ internal sealed class MainWindow : Window
     private readonly MapDetectionService detection;
     private readonly KittyExpressPanel express;
     private readonly PartySessionService partySessions;
+    private readonly LostKittyService lostKitty;
+    private string lostKittyMessage = "";
     private int? dragIndex;
     private bool typeCoordinates;
     private float typedX = 20f;
@@ -54,7 +58,7 @@ internal sealed class MainWindow : Window
     private string manualWorld = "";
     private IReadOnlyList<SessionSummary>? history;
 
-    public MainWindow(SessionController sessions, TreasureCatalog catalog, SessionRepository repository, LootKittySettings settings, Action saveSettings, IPartyList party, MapDetectionService detection, KittyExpressService expressService, PartySessionService partySessions)
+    public MainWindow(SessionController sessions, TreasureCatalog catalog, SessionRepository repository, LootKittySettings settings, Action saveSettings, IPartyList party, MapDetectionService detection, KittyExpressService expressService, PartySessionService partySessions, LostKittyService lostKitty)
         : base("LootKitty###LootKittyMain")
     {
         this.sessions = sessions;
@@ -65,7 +69,8 @@ internal sealed class MainWindow : Window
         this.party = party;
         this.detection = detection;
         this.partySessions = partySessions;
-        express = new KittyExpressPanel(sessions, expressService, () => Open(MainTab.Party));
+        this.lostKitty = lostKitty;
+        express = new KittyExpressPanel(sessions, expressService, lostKitty, () => Open(MainTab.Party));
         SizeConstraints = new WindowSizeConstraints { MinimumSize = new Vector2(520, 420), MaximumSize = new Vector2(1600, 1400) };
         Size = new Vector2(640, 620);
         SizeCondition = ImGuiCond.FirstUseEver;
@@ -228,7 +233,14 @@ internal sealed class MainWindow : Window
         }
         ImGui.NewLine();
 
-        Theme.NotBuilt("Phases 4–6", "Lost Kitty warnings, estimated profit, Lucky/Unlucky Kitty.");
+        if (lostKitty.Me is { IsLost: true } me)
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(Theme.Red, me.Status == TravelStatus.WrongInstance ? "You're in a different instance from the party." : "The party is in another zone.");
+            ImGui.SameLine();
+            if (ImGui.SmallButton("Help me get there")) Open(MainTab.Party);
+        }
+        Theme.NotBuilt("Phases 5–6", "Estimated profit, Lucky/Unlucky Kitty.");
     }
 
     // ---- Multiplayer ---------------------------------------------------------------------------------------------
@@ -568,6 +580,8 @@ internal sealed class MainWindow : Window
             Theme.Hint("Start a session on the Dashboard first.");
             return;
         }
+        DrawTravelBoard(engine);
+        ImGui.Separator();
         Theme.Heading($"Players ({engine.Data.Participants.Count}/8)");
         string? remove = null;
         (int From, int To)? move = null;
@@ -617,8 +631,95 @@ internal sealed class MainWindow : Window
             manualName = "";
         }
         Theme.Hint("Players without LootKitty take part manually: you record their maps for them, and they are never shown as disconnected.");
-        Theme.NotBuilt("Phase 4", "Lost Kitty travel status per player (zone, arrival, grace periods). The game shows party members' zones locally; instance and distance need the multiplayer relay.");
     }
+
+    private void DrawTravelBoard(SessionEngine engine)
+    {
+        Theme.Heading("Lost Kitty");
+        if (!settings.LostKittyEnabled)
+        {
+            Theme.Hint("Lost Kitty is off (Settings → Fun).");
+            return;
+        }
+        var board = lostKitty.Board;
+        var dest = engine.CurrentEntry is { IsFinished: false } current ? current.Location : null;
+        if (dest is null)
+        {
+            Theme.Hint("Travel status shows once the party has a destination with a known location.");
+        }
+        else
+        {
+            ImGui.TextUnformatted($"Kitties at the treasure: {board.AtTreasure}/{board.Total}");
+            ImGui.SameLine();
+            ImGui.TextColored(Theme.Dim, $"· in {dest.ZoneName}: {board.InZone}/{board.Total}");
+            ImGui.ProgressBar(board.Total == 0 ? 0 : (float)board.AtTreasure / board.Total, new Vector2(-1, 6), "");
+        }
+
+        if (lostKitty.Me is { IsLost: true } && dest is not null) DrawLostHelp(dest);
+
+        if (board.Members.Count > 0 && ImGui.BeginTable("##travel", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+        {
+            ImGui.TableSetupColumn("Player");
+            ImGui.TableSetupColumn("Status");
+            ImGui.TableSetupColumn("##actions", ImGuiTableColumnFlags.WidthFixed, 90);
+            foreach (var m in board.Members)
+            {
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(m.Name);
+                ImGui.TableNextColumn();
+                // Colour always comes with the label.
+                ImGui.TextColored(Color(m.Color), LostKittyTracker.Label(m.Status) + (m.Instance is > 0 && m.Status != TravelStatus.WrongZone ? $" (instance {m.Instance})" : ""));
+                if (m.WrongFor is { } wrong && m.Status is TravelStatus.WrongZone or TravelStatus.WrongInstance or TravelStatus.PreparingToTravel)
+                {
+                    ImGui.SameLine();
+                    ImGui.TextColored(Theme.Dim, $"{(int)wrong.TotalMinutes}:{wrong.Seconds:00}");
+                }
+                ImGui.TableNextColumn();
+                var canNudge = m.IsLost && sessions.Sync is { IsHost: true } && engine.Data.Participants.FirstOrDefault(p => p.Key == m.Key) is { MemberId: not null, IsLocalPlayer: false };
+                if (canNudge && ImGui.SmallButton($"Remind##{m.Key}")) lostKittyMessage = lostKitty.Nudge(m);
+            }
+            ImGui.EndTable();
+        }
+        if (lostKittyMessage.Length > 0) ImGui.TextColored(Theme.Pink, lostKittyMessage);
+        if (lostKitty.LastNudge.Length > 0) ImGui.TextColored(Theme.Gold, lostKitty.LastNudge);
+
+        var summary = LostKittyStats.Summarize(engine.Data.LostKittyIncidents);
+        if (summary.LostKittyOfTheNight is { } top)
+            ImGui.TextColored(Theme.Pink, settings.TeasingTitles ? KittyMessages.LostKittyOfTheNight(top.Name, top.WrongTurns) : $"Most wrong turns: {top.Name} ({top.WrongTurns})");
+        Theme.Hint("Nobody counts as lost while loading, teleporting, fighting, in a cutscene or duty, or within 3 minutes of a new destination. " +
+                   "Players without LootKitty: zone from the game's party list only. Distance needs \"Share my distance\" (Settings).");
+    }
+
+    /// <summary>For the local player when they're lost: where to go and the Kitty Express buttons (each one a click).</summary>
+    private void DrawLostHelp(TreasureLocation dest)
+    {
+        ImGui.Spacing();
+        ImGui.Separator();
+        {
+            if (lostKitty.Me!.Status == TravelStatus.WrongInstance && lostKitty.PartyInstance() is { } inst)
+            {
+                ImGui.TextColored(Theme.Orange, KittyMessages.YouSeemInWrongInstance(settings.PlayfulMessages, inst));
+                Theme.Hint("Change instance at the aetheryte in this zone (the game's own instance menu).");
+            }
+            else
+            {
+                ImGui.TextColored(Theme.Orange, KittyMessages.YouSeemLost(settings.PlayfulMessages, dest.ZoneName));
+            }
+            express.Draw(compact: true);
+        }
+        ImGui.Separator();
+    }
+
+    private static Vector4 Color(StatusColor c) => c switch
+    {
+        StatusColor.Green => Theme.Green,
+        StatusColor.Blue => Theme.Blue,
+        StatusColor.Yellow => Theme.Yellow,
+        StatusColor.Orange => Theme.Orange,
+        StatusColor.Red => Theme.Red,
+        _ => Theme.Gray,
+    };
 
     // ---- History -------------------------------------------------------------------------------------------------
 
@@ -677,12 +778,13 @@ internal sealed class MainWindow : Window
         changed |= Check("Use multiplayer automatically in a party", () => settings.AutoPartySessions, v => settings.AutoPartySessions = v,
             "Starting a session in a party shares it with the party, and you join your party's session without a code.");
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Leave empty to use the built-in relay. For self-hosting or testing (e.g. http://127.0.0.1:8787). Takes effect for the next session.");
-        Theme.Hint("Zone and distance sharing come with Lost Kitty (Phase 4).");
-        changed |= Check("Share my zone with the session", () => settings.ShareZone, v => settings.ShareZone = v, "Used for party arrival and Lost Kitty.");
+        changed |= Check("Share my zone with the session", () => settings.ShareZone, v => settings.ShareZone = v,
+            "Zone, instance and what you're doing (loading, teleporting, in combat…) for party arrival and Lost Kitty. Off: you show as \"location unknown\" and are never counted as lost.");
         changed |= Check("Share my distance to the treasure", () => settings.SharePosition, v => settings.SharePosition = v,
-            "Only distance to the current treasure, only during a session. No movement history is kept.");
+            "Only a rough distance to the current treasure (at it, near, far), only during a session. Never your position; no movement history is kept.");
         changed |= Check("Leave me out of rankings", () => settings.ExcludeMeFromRankings, v => settings.ExcludeMeFromRankings = v, null);
-        changed |= Check("Track Lost Kitty statistics about me", () => settings.TrackLostKittyStats, v => settings.TrackLostKittyStats = v, null);
+        changed |= Check("Track Lost Kitty statistics about me", () => settings.TrackLostKittyStats, v => settings.TrackLostKittyStats = v,
+            "Wrong turns and reunions in this session's statistics (Lost Kitty of the Night).");
 
         ImGui.Separator();
         Theme.Heading("Fun");

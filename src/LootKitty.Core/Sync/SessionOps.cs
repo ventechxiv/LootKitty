@@ -86,6 +86,9 @@ public static class SessionOps
                 return engine.RemoveParticipant(Str(a, "key"), actor);
             case Ops.ParticipantMove:
                 return engine.MoveParticipant(a["from"]!.GetValue<int>(), a["to"]!.GetValue<int>(), actor);
+            case Ops.LostKittyIncident:
+                return engine.RecordLostKittyIncident(Str(a, "key"), Str(a, "name"), Enum<LostKitty.IncidentKind>(a, "kind"),
+                    a["revision"]!.GetValue<int>(), a["delaySeconds"]!.GetValue<double>(), actor);
             default:
                 // A newer client's op: ignored, identically everywhere.
                 return OperationResult.Fail($"Unknown operation {e.Op}");

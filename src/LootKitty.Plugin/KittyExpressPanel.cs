@@ -6,7 +6,7 @@ using Dalamud.Bindings.ImGui;
 namespace LootKitty.Plugin;
 
 /// <summary>Kitty Express UI, drawn in full on its tab and compact on the Dashboard.</summary>
-internal sealed class KittyExpressPanel(SessionController sessions, KittyExpressService express, Action showPartyTab)
+internal sealed class KittyExpressPanel(SessionController sessions, KittyExpressService express, LostKittyService lostKitty, Action showPartyTab)
 {
     private string actionMessage = "";
 
@@ -58,12 +58,22 @@ internal sealed class KittyExpressPanel(SessionController sessions, KittyExpress
         DrawActions(loc, aeth, advice, revision, compact);
         if (actionMessage.Length > 0) ImGui.TextColored(Theme.Pink, actionMessage);
 
-        var arrival = express.Arrival(loc);
         ImGui.Spacing();
-        ImGui.TextUnformatted($"Kitties in {loc.ZoneName}: {arrival.InZone}/{arrival.Total}");
-        ImGui.SameLine();
-        ImGui.TextColored(Theme.Dim, $"· near the treasure: {arrival.NearTreasure} (approx.)");
-        ImGui.ProgressBar(arrival.Total == 0 ? 0 : (float)arrival.InZone / arrival.Total, new Vector2(compact ? 220 : -1, 6), "");
+        var board = lostKitty.Board;
+        if (board.Total > 0)
+        {
+            ImGui.TextUnformatted($"Kitties at the treasure: {board.AtTreasure}/{board.Total}");
+            ImGui.SameLine();
+            ImGui.TextColored(Theme.Dim, $"· in {loc.ZoneName}: {board.InZone}/{board.Total}");
+            ImGui.ProgressBar((float)board.InZone / board.Total, new Vector2(compact ? 220 : -1, 6), "");
+        }
+        else
+        {
+            // Lost Kitty turned off: the game's party list only.
+            var arrival = express.Arrival(loc);
+            ImGui.TextUnformatted($"Kitties in {loc.ZoneName}: {arrival.InZone}/{arrival.Total}");
+            ImGui.ProgressBar(arrival.Total == 0 ? 0 : (float)arrival.InZone / arrival.Total, new Vector2(compact ? 220 : -1, 6), "");
+        }
 
         if (!compact) DrawAlternatives(loc, aeth, revision);
     }

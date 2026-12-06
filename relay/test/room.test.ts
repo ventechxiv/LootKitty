@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { Conn, HOST_GRACE_MS, IDLE_DELETE_MS, Room } from "../src/room";
+import { Conn, HOST_GRACE_MS, IDLE_DELETE_MS, NUDGE_MIN_MS, Room, StatusRecord } from "../src/room";
 import { MemoryStore } from "../src/store";
 
 class FakeConn implements Conn {
@@ -7,7 +7,9 @@ class FakeConn implements Conn {
   open = true;
   frames: any[] = [];
   constructor(private readonly world: World) {}
+  status: StatusRecord | null = null;
   setMember(id: string) { this.memberId = id; }
+  setStatus(s: StatusRecord) { this.status = s; }
   send(text: string) { if (this.open) this.frames.push(text === "pong" ? text : JSON.parse(text)); }
   close() { if (!this.open) return; this.open = false; this.world.room.onClose(this); }
   take(type?: string) { const f = this.frames.filter((x) => !type || x.type === type); this.frames = []; return f; }
@@ -222,5 +224,82 @@ describe("room: ended sessions and host check", () => {
     expect(await w.room.isHost(token)).toBe(false);
     const late = await w.connect("Lily");
     expect(late.take()[0]).toMatchObject({ type: "error", code: "not_found" });
+  });
+});
+
+describe("lost kitty", () => {
+  let w: World;
+  const send = (c: FakeConn, frame: object) => w.room.onMessage(c, JSON.stringify({ v: 1, ...frame }));
+  beforeEach(async () => {
+    w = new World();
+    w.room.init("5e551011-0000-4000-8000-000000000001", "Map night");
+  });
+
+  it("passes on cleaned travel statuses to the others and to late joiners", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    const zoey = await w.connect("Zoey");
+    host.take(); zoey.take();
+    await send(zoey, { type: "status", status: { territory: 1191, instance: 2, distance: "Near", flags: ["Teleporting", "Hacking"], position: [1, 2, 3] } });
+    const [frame] = host.take("status");
+    expect(frame).toMatchObject({ memberId: "m2", status: { territory: 1191, instance: 2, distance: "Near", flags: ["Teleporting"], tracked: true, stats: true } });
+    expect(frame.status.position).toBeUndefined();
+    expect(zoey.take("status")).toEqual([]); // not echoed
+
+    // Too soon: dropped. After 2 s: passed on.
+    await send(zoey, { type: "status", status: { territory: 129, instance: 0, flags: [] } });
+    expect(host.take("status")).toEqual([]);
+    w.now += 2_000;
+    await send(zoey, { type: "status", status: { territory: 129, instance: 0, flags: [] } });
+    expect(host.take("status")[0].status.territory).toBe(129);
+
+    const lily = await w.connect("Lily");
+    const statuses = lily.take("status");
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]).toMatchObject({ memberId: "m2", status: { territory: 129 } });
+  });
+
+  it("refuses malformed statuses", async () => {
+    const host = await w.connect("Nyxxie");
+    host.take();
+    await send(host, { type: "status", status: { territory: -1 } });
+    expect(host.take("error")[0]).toMatchObject({ code: "invalid" });
+    await send(host, { type: "status", status: "here" });
+    expect(host.take("error")[0]).toMatchObject({ code: "invalid" });
+  });
+
+  it("only the host nudges, one member at a time, once a minute", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    const zoey = await w.connect("Zoey");
+    const lily = await w.connect("Lily");
+    host.take(); zoey.take(); lily.take();
+
+    await send(zoey, { type: "nudge", to: "m3" });
+    expect(zoey.take("error")[0]).toMatchObject({ code: "forbidden" });
+    await send(host, { type: "nudge", to: "m2" });
+    expect(zoey.take("nudge")[0]).toMatchObject({ from: "m1" });
+    expect(lily.take("nudge")).toEqual([]);
+    await send(host, { type: "nudge", to: "m2" });
+    expect(host.take("error")[0]).toMatchObject({ code: "rate_limited" });
+    await send(host, { type: "nudge", to: "m3" });
+    expect(lily.take("nudge")).toHaveLength(1);
+    w.now += NUDGE_MIN_MS;
+    await send(host, { type: "nudge", to: "m2" });
+    expect(zoey.take("nudge")).toHaveLength(1);
+    await send(host, { type: "nudge", to: "m9" });
+    expect(host.take("error")[0]).toMatchObject({ code: "invalid" });
+  });
+
+  it("logs incidents from the host only", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    const zoey = await w.connect("Zoey");
+    host.take(); zoey.take();
+    const incident = { key: "Zoey@Lamia", name: "Zoey", kind: "WrongZone", revision: 3, delaySeconds: 200 };
+    await w.command(zoey, "lostkitty.incident", incident);
+    expect(zoey.take("error")[0]).toMatchObject({ code: "forbidden" });
+    await w.command(host, "lostkitty.incident", incident);
+    expect(zoey.take("event")[0]).toMatchObject({ op: "lostkitty.incident", args: incident });
   });
 });

@@ -25,8 +25,10 @@ export const MAX_PLAYERS = 8;
 
 export const CLIENT_OPS = new Set([
   "session.import", "session.end", "map.add", "map.remove", "map.move", "map.status", "map.location", "queue.mode",
-  "queue.advance", "state.set", "participant.add", "participant.remove", "participant.move", "host.transfer", "member.leave",
+  "queue.advance", "state.set", "participant.add", "participant.remove", "participant.move", "host.transfer", "member.leave", "lostkitty.incident",
 ]);
+
+export const INCIDENT_KINDS = ["WrongZone", "WrongInstance", "Reunion"];
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -81,6 +83,15 @@ export function check(room: RoomView, actor: string, op: string, args: Record<st
     case "host.transfer":
       if (!host) return "forbidden";
       return activeMembers(room).some((m) => m.memberId === args.memberId) ? null : "invalid";
+    case "lostkitty.incident": {
+      if (!host) return "forbidden";
+      const key = str(args.key), name = str(args.name);
+      const ok = key !== null && key.length > 0 && key.length <= 80 && name !== null && name.length <= 32
+        && INCIDENT_KINDS.includes(str(args.kind) ?? "")
+        && Number.isInteger(args.revision) && (args.revision as number) >= 0
+        && typeof args.delaySeconds === "number" && args.delaySeconds >= 0 && args.delaySeconds <= 86_400;
+      return ok ? null : "invalid";
+    }
   }
   return "invalid";
 }
@@ -102,4 +113,31 @@ export function newCode(random: (n: number) => Uint8Array): string {
     }
   }
   return code;
+}
+
+// ---- Travel status (Lost Kitty): not logged, latest per member only -------------------------------------------------
+
+export const STATUS_FLAGS = ["Loading", "Teleporting", "Casting", "InCombat", "InCutscene", "BoundByDuty", "Occupied", "InTreasureDungeon"];
+export const DISTANCES = ["Unknown", "AtTreasure", "Near", "Far"];
+
+export interface TravelStatus {
+  territory: number | null;
+  instance: number | null;
+  distance: string;
+  flags: string[];
+  tracked: boolean;
+  stats: boolean;
+}
+
+/** The status as the relay passes it on: only known fields and values, so nothing else can ride along. Null if malformed. */
+export function cleanStatus(v: unknown): TravelStatus | null {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return null;
+  const s = v as Record<string, unknown>;
+  const int = (x: unknown, max: number) => (x === null || x === undefined ? null : Number.isInteger(x) && (x as number) >= 0 && (x as number) <= max ? (x as number) : undefined);
+  const territory = int(s.territory, 65_535);
+  const instance = int(s.instance, 9);
+  if (territory === undefined || instance === undefined) return null;
+  const distance = typeof s.distance === "string" && DISTANCES.includes(s.distance) ? s.distance : "Unknown";
+  const flags = Array.isArray(s.flags) ? STATUS_FLAGS.filter((f) => (s.flags as unknown[]).includes(f)) : [];
+  return { territory, instance, distance, flags, tracked: s.tracked !== false, stats: s.stats !== false };
 }
