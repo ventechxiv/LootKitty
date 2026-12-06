@@ -1,0 +1,62 @@
+using LootKitty.Core.Queue;
+
+namespace LootKitty.Core.Sessions;
+
+/// <summary>
+/// What a player can do to a session. In local mode the change happens at once (<see cref="LocalSessionActions"/>); in a
+/// multiplayer session it is sent to the relay and happens when the event comes back (Sync.SyncedSessionActions), so
+/// the UI and map detection never touch the engine directly.
+/// </summary>
+public interface ISessionActions
+{
+    /// <summary>True when changes are sent to a relay rather than applied at once.</summary>
+    bool IsShared { get; }
+    /// <summary>Host-only actions (queue order, mode, state, party) are allowed. Always true in local mode.</summary>
+    bool CanHost { get; }
+
+    OperationResult AddMap(Guid id, string owner, uint rankId, string mapType, TreasureLocation? location);
+    OperationResult RemoveMap(Guid id);
+    OperationResult MoveMap(Guid id, int toIndex);
+    OperationResult SetMapStatus(Guid id, MapStatus status);
+    OperationResult SetLocation(Guid id, TreasureLocation location);
+    OperationResult SetMode(QueueMode mode);
+    OperationResult Advance(bool hostOverride = false);
+    OperationResult SetState(SessionState to, bool force, string reason);
+    OperationResult AddParticipant(string name, string world);
+    OperationResult RemoveParticipant(string key);
+    OperationResult MoveParticipant(int from, int to);
+    OperationResult End();
+}
+
+public sealed class LocalSessionActions(SessionEngine engine, Func<string> actor) : ISessionActions
+{
+    public bool IsShared => false;
+    public bool CanHost => true;
+
+    public OperationResult AddMap(Guid id, string owner, uint rankId, string mapType, TreasureLocation? location)
+    {
+        engine.AddMap(owner, rankId, mapType, location, actor(), id);
+        return OperationResult.Success();
+    }
+
+    public OperationResult RemoveMap(Guid id) => engine.RemoveMap(id, actor());
+
+    public OperationResult MoveMap(Guid id, int toIndex)
+    {
+        var from = engine.Data.Queue.FindIndex(e => e.Id == id);
+        return from < 0 ? OperationResult.Fail("No such map") : engine.MoveMap(from, toIndex, actor());
+    }
+
+    public OperationResult SetMapStatus(Guid id, MapStatus status) => engine.SetMapStatus(id, status, actor());
+    public OperationResult SetLocation(Guid id, TreasureLocation location) => engine.SetLocation(id, location, actor());
+    public OperationResult SetMode(QueueMode mode) => engine.SetMode(mode, actor());
+    public OperationResult Advance(bool hostOverride = false) => engine.Advance(actor(), hostOverride);
+
+    public OperationResult SetState(SessionState to, bool force, string reason) =>
+        force ? engine.ForceState(to, reason, actor()) : engine.TransitionTo(to, reason, actor());
+
+    public OperationResult AddParticipant(string name, string world) => engine.AddParticipant(name, world, hasPlugin: false, actor());
+    public OperationResult RemoveParticipant(string key) => engine.RemoveParticipant(key, actor());
+    public OperationResult MoveParticipant(int from, int to) => engine.MoveParticipant(from, to, actor());
+    public OperationResult End() => engine.End(actor());
+}

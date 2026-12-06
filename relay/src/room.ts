@@ -1,0 +1,413 @@
+// One multiplayer session: orders commands into an event log, checks permissions, keeps members and the host.
+// No Cloudflare APIs here, so it runs in plain unit tests; the Durable Object (do.ts) supplies storage and sockets.
+
+import { activeMembers, check, ErrorCode, MAX_PLAYERS, MemberInfo, playerCount, RoomView } from "./rules";
+
+export const MAX_FRAME = 16 * 1024;
+export const MAX_IMPORT_FRAME = 64 * 1024;
+export const MAX_EVENTS = 10_000;
+export const HOST_GRACE_MS = 60_000;
+export const IDLE_DELETE_MS = 12 * 60 * 60 * 1000;
+export const RATE_WINDOW_MS = 10_000;
+export const RATE_MAX = 20;
+
+export interface Member extends MemberInfo {
+  tokenHash: string;
+  disconnectedUtc: number | null;
+}
+
+export interface StoredEvent {
+  seq: number;
+  commandId: string | null;
+  actor: string;
+  op: string;
+  args: unknown;
+  utc: number;
+}
+
+export interface Meta {
+  sessionId: string;
+  name: string;
+  createdUtc: number;
+  hostId: string | null;
+  imported: boolean;
+  nextMember: number;
+  lastActivity: number;
+  /** Set by session.end: nobody can join any more. */
+  ended?: boolean;
+}
+
+/** Persistence used by the room. The Durable Object implements it with SQLite; tests with memory. */
+export interface Store {
+  loadMeta(): Meta | null;
+  saveMeta(meta: Meta): void;
+  loadMembers(): Member[];
+  saveMember(m: Member): void;
+  loadMaps(): Map<string, string>;
+  saveMap(id: string, owner: string): void;
+  loadManual(): string[];
+  saveManual(keys: string[]): void;
+  lastSeq(): number;
+  appendEvent(e: StoredEvent): void;
+  eventsAfter(seq: number): StoredEvent[];
+  /** True if an event in the log came from this command (resends are ignored). */
+  hasCommand(id: string): boolean;
+  deleteAll(): void;
+}
+
+/** A WebSocket as the room sees it. `memberId` survives hibernation (the DO keeps it in the socket attachment). */
+export interface Conn {
+  memberId: string | null;
+  setMember(id: string): void;
+  send(text: string): void;
+  close(code: number, reason: string): void;
+}
+
+export interface Env {
+  now(): number;
+  newToken(): string;
+  hash(token: string): Promise<string>;
+  connections(): Conn[];
+}
+
+const iso = (ms: number) => new Date(ms).toISOString();
+
+export class Room implements RoomView {
+  private meta: Meta | null;
+  members: Member[];
+  mapOwners: Map<string, string>;
+  manualPlayers: string[];
+  private readonly rate = new WeakMap<Conn, number[]>();
+
+  constructor(private readonly store: Store, private readonly env: Env) {
+    this.meta = store.loadMeta();
+    this.members = store.loadMembers();
+    this.mapOwners = store.loadMaps();
+    this.manualPlayers = store.loadManual();
+  }
+
+  get exists() { return this.meta !== null; }
+  get hostId() { return this.meta?.hostId ?? null; }
+  get imported() { return this.meta?.imported ?? false; }
+  get sessionId() { return this.meta?.sessionId ?? null; }
+  get ended() { return this.meta?.ended ?? false; }
+
+  /** True if `token` belongs to the current host of a live session (party directory registration). */
+  async isHost(token: string): Promise<boolean> {
+    if (!this.meta || this.meta.ended || !this.meta.hostId) return false;
+    const hash = await this.env.hash(token);
+    return this.members.some((m) => !m.left && m.memberId === this.meta!.hostId && m.tokenHash === hash);
+  }
+
+  /** Creates the room. False if it already exists (code collision: pick another code). */
+  init(sessionId: string, name: string): boolean {
+    if (this.meta) return false;
+    const now = this.env.now();
+    this.meta = { sessionId, name: name.slice(0, 64) || "Map night", createdUtc: now, hostId: null, imported: false, nextMember: 1, lastActivity: now };
+    this.store.saveMeta(this.meta);
+    return true;
+  }
+
+  async onMessage(conn: Conn, text: string): Promise<void> {
+    if (!this.meta) {
+      this.error(conn, null, "not_found", "No such session");
+      conn.close(4404, "not found");
+      return;
+    }
+    const size = new TextEncoder().encode(text).length;
+    if (size > MAX_IMPORT_FRAME) return this.error(conn, null, "too_large", "Message too large");
+    let msg: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object");
+      msg = parsed;
+    } catch {
+      return this.error(conn, null, "invalid", "Not JSON");
+    }
+    if (msg.v !== 1) return this.error(conn, null, "invalid", "Unsupported protocol version");
+
+    switch (msg.type) {
+      case "hello":
+        return this.hello(conn, msg);
+      case "resync":
+        if (!conn.memberId) return this.error(conn, null, "invalid", "Say hello first");
+        for (const e of this.store.eventsAfter(Number(msg.lastSeq) || 0)) conn.send(this.eventFrame(e));
+        return;
+      case "command":
+        if (size > MAX_FRAME && msg.op !== "session.import") return this.error(conn, str(msg.commandId), "too_large", "Message too large");
+        return this.command(conn, msg);
+      default:
+        return this.error(conn, null, "invalid", "Unknown message type");
+    }
+  }
+
+  onClose(conn: Conn): void {
+    const m = conn.memberId ? this.members.find((x) => x.memberId === conn.memberId) : undefined;
+    if (!m || m.left) return;
+    // Another socket of the same member (a reconnect) may still be open.
+    if (this.isConnected(m.memberId, conn)) return;
+    m.disconnectedUtc = this.env.now();
+    this.store.saveMember(m);
+    this.presence(conn);
+  }
+
+  /** Host migration and idle cleanup. Returns when to run again (ms), or null when the room was deleted. */
+  alarm(): number | null {
+    if (!this.meta) return null;
+    const now = this.env.now();
+    if (now - this.meta.lastActivity >= IDLE_DELETE_MS && this.env.connections().length === 0) {
+      this.store.deleteAll();
+      this.meta = null;
+      return null;
+    }
+    const host = this.members.find((m) => m.memberId === this.meta!.hostId);
+    if (host && !host.left && !this.isConnected(host.memberId) && host.disconnectedUtc !== null && now - host.disconnectedUtc >= HOST_GRACE_MS) {
+      this.pickHost(true, null);
+    }
+    return this.nextAlarm();
+  }
+
+  nextAlarm(): number | null {
+    if (!this.meta) return null;
+    let next = this.meta.lastActivity + IDLE_DELETE_MS;
+    const host = this.members.find((m) => m.memberId === this.meta!.hostId);
+    if (host && host.disconnectedUtc !== null && !this.isConnected(host.memberId)) next = Math.min(next, host.disconnectedUtc + HOST_GRACE_MS);
+    return Math.max(next, this.env.now() + 1000);
+  }
+
+  // ---- hello -------------------------------------------------------------------------------------------------------
+
+  private async hello(conn: Conn, msg: Record<string, unknown>): Promise<void> {
+    if (this.meta!.ended) {
+      this.error(conn, null, "not_found", "That session has ended");
+      conn.close(4404, "ended");
+      return;
+    }
+    const name = str(msg.name)?.trim() ?? "";
+    const world = str(msg.world)?.trim() ?? "";
+    if (!name || name.length > 32 || world.length > 32) return this.error(conn, null, "invalid", "Name required (32 characters at most)");
+    const token = str(msg.token);
+    const lastSeq = typeof msg.lastSeq === "number" ? msg.lastSeq : 0;
+    const now = this.env.now();
+    const newEvents: StoredEvent[] = [];
+
+    let member: Member | undefined;
+    if (token) {
+      const hash = await this.env.hash(token);
+      member = activeMembers(this).find((m) => (m as Member).tokenHash === hash) as Member | undefined;
+    }
+    const known = member !== undefined;
+    let newToken: string | null = null;
+
+    if (!member) {
+      const same = activeMembers(this).find((m) => m.name === name && m.world === world) as Member | undefined;
+      if (same) {
+        if (this.isConnected(same.memberId)) return this.error(conn, null, "taken", "That character is already connected to this session");
+        member = same;
+        newToken = this.env.newToken();
+        member.tokenHash = await this.env.hash(newToken);
+      }
+    }
+    if (!member) {
+      const key = `${name}@${world}`;
+      const wasManual = this.manualPlayers.includes(key);
+      if (!wasManual && playerCount(this) >= MAX_PLAYERS) return this.error(conn, null, "full", "Session is full");
+      if (this.store.lastSeq() + 2 > MAX_EVENTS) return this.error(conn, null, "quota", "Session log is full; start a new session");
+      newToken = this.env.newToken();
+      member = {
+        memberId: `m${this.meta!.nextMember++}`, name, world, joinedUtc: now, left: false,
+        tokenHash: await this.env.hash(newToken), disconnectedUtc: null,
+      };
+      this.members.push(member);
+      if (wasManual) {
+        this.manualPlayers = this.manualPlayers.filter((k) => k !== key);
+        this.store.saveManual(this.manualPlayers);
+      }
+      newEvents.push(this.append(null, "relay", "member.join", { memberId: member.memberId, name, world }));
+      if (!this.meta!.hostId) {
+        this.meta!.hostId = member.memberId;
+        newEvents.push(this.append(null, "relay", "host.change", { memberId: member.memberId }));
+      }
+      this.store.saveMeta(this.meta!);
+    }
+    if (newToken === null) {
+      // Known token: keep it.
+      newToken = token!;
+    }
+
+    // Close an older socket of the same member (reconnect before the old one timed out).
+    for (const c of this.env.connections()) if (c !== conn && c.memberId === member.memberId) c.close(4000, "replaced");
+    conn.setMember(member.memberId);
+    member.disconnectedUtc = null;
+    this.store.saveMember(member);
+    this.touch(now);
+
+    const last = this.store.lastSeq();
+    const reset = !known || lastSeq <= 0 || lastSeq > last;
+    const events = this.store.eventsAfter(reset ? 0 : lastSeq);
+    conn.send(JSON.stringify({
+      type: "welcome",
+      memberId: member.memberId,
+      token: newToken,
+      hostId: this.meta!.hostId,
+      session: { sessionId: this.meta!.sessionId, name: this.meta!.name, createdUtc: iso(this.meta!.createdUtc) },
+      members: this.membersJson(),
+      reset,
+      events: events.map((e) => this.eventObject(e)),
+    }));
+    for (const e of newEvents) this.broadcast(e, conn);
+    this.presence();
+  }
+
+  // ---- commands ----------------------------------------------------------------------------------------------------
+
+  private command(conn: Conn, msg: Record<string, unknown>): void {
+    const actor = conn.memberId;
+    const commandId = str(msg.commandId);
+    if (!actor) return this.error(conn, commandId, "invalid", "Say hello first");
+    if (!commandId || commandId.length > 64) return this.error(conn, null, "invalid", "commandId required");
+    if (this.store.hasCommand(commandId)) return; // a resend of a command already in the log: the client has it via welcome/events
+    if (!this.allow(conn)) return this.error(conn, commandId, "rate_limited", "Too many commands; slow down");
+    const op = str(msg.op) ?? "";
+    const args = (typeof msg.args === "object" && msg.args !== null && !Array.isArray(msg.args) ? msg.args : {}) as Record<string, unknown>;
+    const code = check(this, actor, op, args);
+    if (code) return this.error(conn, commandId, code, `${op} refused: ${code}`);
+    if (this.store.lastSeq() + 2 > MAX_EVENTS) return this.error(conn, commandId, "quota", "Session log is full; start a new session");
+
+    this.touch(this.env.now());
+    switch (op) {
+      case "session.import": {
+        const snapshot = args.snapshot as Record<string, unknown>;
+        for (const e of arr(snapshot.queue)) {
+          const id = str(e.id)?.toLowerCase();
+          if (id) this.saveMap(id, str(e.owner) ?? "");
+        }
+        for (const p of arr(snapshot.participants)) {
+          const key = `${str(p.name) ?? ""}@${str(p.world) ?? ""}`;
+          if (!activeMembers(this).some((m) => `${m.name}@${m.world}` === key) && !this.manualPlayers.includes(key)) this.manualPlayers.push(key);
+        }
+        this.manualPlayers = this.manualPlayers.slice(0, Math.max(0, MAX_PLAYERS - activeMembers(this).length));
+        this.store.saveManual(this.manualPlayers);
+        this.meta!.imported = true;
+        this.store.saveMeta(this.meta!);
+        break;
+      }
+      case "map.add":
+        this.saveMap(str(args.id)!.toLowerCase(), str(args.owner)!);
+        break;
+      case "participant.add":
+        this.manualPlayers.push(`${str(args.name)!.trim()}@${(str(args.world) ?? "").trim()}`);
+        this.store.saveManual(this.manualPlayers);
+        break;
+      case "participant.remove":
+        this.manualPlayers = this.manualPlayers.filter((k) => k !== args.key);
+        this.store.saveManual(this.manualPlayers);
+        break;
+      case "session.end":
+        this.meta!.ended = true;
+        this.store.saveMeta(this.meta!);
+        break;
+      case "host.transfer":
+        this.meta!.hostId = str(args.memberId);
+        this.store.saveMeta(this.meta!);
+        this.broadcast(this.append(commandId, actor, "host.change", { memberId: args.memberId }));
+        this.presence();
+        return;
+    }
+    this.broadcast(this.append(commandId, actor, op, args));
+
+    if (op === "member.leave") {
+      const m = this.members.find((x) => x.memberId === actor)!;
+      m.left = true;
+      this.store.saveMember(m);
+      if (this.meta!.hostId === actor) this.pickHost(false, commandId);
+      for (const c of this.env.connections()) if (c.memberId === actor) c.close(1000, "left");
+      this.presence();
+    }
+  }
+
+  private allow(conn: Conn): boolean {
+    const now = this.env.now();
+    const times = (this.rate.get(conn) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+    if (times.length >= RATE_MAX) {
+      this.rate.set(conn, times);
+      return false;
+    }
+    times.push(now);
+    this.rate.set(conn, times);
+    return true;
+  }
+
+  // ---- helpers -----------------------------------------------------------------------------------------------------
+
+  private pickHost(requireConnected: boolean, commandId: string | null): void {
+    const next = activeMembers(this)
+      .filter((m) => m.memberId !== this.meta!.hostId && (!requireConnected || this.isConnected(m.memberId)))
+      .sort((a, b) => a.joinedUtc - b.joinedUtc || (a.memberId < b.memberId ? -1 : 1))[0];
+    if (!next) {
+      if (!requireConnected) {
+        this.meta!.hostId = null;
+        this.store.saveMeta(this.meta!);
+      }
+      return;
+    }
+    this.meta!.hostId = next.memberId;
+    this.store.saveMeta(this.meta!);
+    this.broadcast(this.append(commandId, "relay", "host.change", { memberId: next.memberId }));
+    this.presence();
+  }
+
+  private isConnected(memberId: string, except?: Conn): boolean {
+    return this.env.connections().some((c) => c !== except && c.memberId === memberId);
+  }
+
+  private saveMap(id: string, owner: string): void {
+    this.mapOwners.set(id, owner);
+    this.store.saveMap(id, owner);
+  }
+
+  /** Activity is saved at most hourly: it only matters for deleting rooms idle for 12 h, and each write counts against the free plan. */
+  private touch(now: number): void {
+    const stale = now - this.meta!.lastActivity > 60 * 60 * 1000;
+    this.meta!.lastActivity = now;
+    if (stale) this.store.saveMeta(this.meta!);
+  }
+
+  private append(commandId: string | null, actor: string, op: string, args: unknown): StoredEvent {
+    const e: StoredEvent = { seq: this.store.lastSeq() + 1, commandId, actor, op, args, utc: this.env.now() };
+    this.store.appendEvent(e);
+    return e;
+  }
+
+  private eventObject(e: StoredEvent) {
+    return { type: "event", seq: e.seq, commandId: e.commandId, actor: e.actor, op: e.op, args: e.args, utc: iso(e.utc) };
+  }
+
+  private eventFrame(e: StoredEvent): string {
+    return JSON.stringify(this.eventObject(e));
+  }
+
+  private broadcast(e: StoredEvent, except?: Conn): void {
+    const text = this.eventFrame(e);
+    for (const c of this.env.connections()) if (c !== except && c.memberId) c.send(text);
+  }
+
+  private membersJson() {
+    return activeMembers(this).map((m) => ({
+      memberId: m.memberId, name: m.name, world: m.world, connected: this.isConnected(m.memberId), joinedUtc: iso(m.joinedUtc),
+    }));
+  }
+
+  private presence(except?: Conn): void {
+    const text = JSON.stringify({ type: "presence", hostId: this.meta?.hostId ?? null, members: this.membersJson() });
+    for (const c of this.env.connections()) if (c !== except && c.memberId) c.send(text);
+  }
+
+  private error(conn: Conn, commandId: string | null, code: ErrorCode, message: string): void {
+    conn.send(JSON.stringify({ type: "error", commandId, code, message }));
+  }
+}
+
+const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const arr = (v: unknown): Record<string, unknown>[] =>
+  Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null) : [];

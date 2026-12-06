@@ -1,0 +1,115 @@
+# LootKitty sync protocol, version 1
+
+The source of truth for the relay (`relay/`, TypeScript) and the client (`LootKitty.Core/Sync`, C#). Both test suites
+run the vectors in `protocol/test-vectors.json` so the two sides cannot drift apart.
+
+## Model: server-ordered event log
+
+- The relay is the **authority on order and permission**. It accepts commands, checks who may send them, removes
+  duplicates, stamps each accepted command with the next sequence number (`seq`) and the server time, stores it and
+  broadcasts it to every member.
+- Every client applies the **same events in the same order** with the same deterministic rules (`SessionOps`), so all
+  clients end up with identical session state. A command the rules reject (e.g. an invalid state change) is rejected
+  identically on every client.
+- A client never changes shared state directly: it sends a command and applies it when the event comes back.
+- Event ids that a client generates (map ids) are part of the command, so applying an event never invents ids.
+- `destinationRevision` is part of the derived state, so a stale teleport button is detected the same way everywhere.
+
+## Transport
+
+- `POST /v1/sessions` with `{"name": "Map night"}` → `{"code": "K7QX2MPA", "sessionId": "<guid>"}`.
+- `GET /v1/sessions/{code}/ws` with WebSocket upgrade. Every frame is a single JSON object (UTF-8 text), except the
+  keep-alive: the client sends the text `ping` and the relay answers `pong` without waking the room.
+- Codes: 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789`. The code is the access secret for the session.
+- Limits: frames ≤ 16 KiB (`session.import` ≤ 64 KiB); ≤ 20 commands per 10 s per connection; ≤ 8 players per
+  session, counting players added by hand; rooms are deleted after 12 h without activity.
+
+## Client → relay
+
+`hello`, sent first on every connection:
+```json
+{ "v": 1, "type": "hello", "name": "Nyxxie", "world": "Lamia", "token": null, "lastSeq": 0 }
+```
+- `token` (from an earlier `welcome`) reconnects as the same member; an older socket of that member is closed. Without a
+  valid token, a new member is created, unless a member with the same name and world exists: that member is taken over
+  (with a new token) only if it is currently disconnected, otherwise `taken`. A player the host added by hand who joins
+  with LootKitty becomes a member and no longer counts twice.
+- `welcome.reset` is true when the token was not recognised, `lastSeq` is 0, or `lastSeq` is beyond the log (e.g. a
+  room that was deleted and recreated).
+- Errors answering a `hello` (`not_found`, `full`, `taken`, `invalid`) end the client's attempt; it does not retry.
+
+`command`:
+```json
+{ "v": 1, "type": "command", "commandId": "<guid>", "op": "map.add", "args": { ... } }
+```
+`resync`, if a client sees a gap in `seq`; the relay answers with the missing `event` frames (duplicates are ignored by `seq`):
+```json
+{ "v": 1, "type": "resync", "lastSeq": 41 }
+```
+
+## Relay → client
+
+- `welcome`: `{ "type": "welcome", "memberId", "token", "hostId", "session": { "sessionId", "name", "createdUtc" }, "members": [Member], "reset": bool, "events": [Event] }`.
+  `events` holds every event after the client's `lastSeq`. If `reset` is true, the client discards its copy and rebuilds from `events`, which then contains the full log.
+- `event`: `{ "type": "event", "seq": 42, "commandId": "<guid or null>", "actor": "<memberId or 'relay'>", "op": "...", "args": { ... }, "utc": "2026-12-06T21:00:00.000Z" }`
+- `presence`: `{ "type": "presence", "hostId", "members": [Member] }`, where Member is `{ "memberId", "name", "world", "connected", "joinedUtc" }`. Presence is not stored and carries no `seq`.
+- `error`: `{ "type": "error", "commandId": "<guid or null>", "code": "forbidden|invalid|rate_limited|full|not_found|taken|too_large|quota", "message": "..." }`
+
+## Operations
+
+| op | Sent by | Args | Checked by relay |
+|---|---|---|---|
+| `session.import` | host | `{ "snapshot": SessionSnapshot }` | host only; once, before any other client op |
+| `session.end` | host | `{}` | host only |
+| `map.add` | anyone | `{ "id", "owner", "rankId", "mapType", "location": Location or null }` | owner must be the sender's name unless host; id unique |
+| `map.remove` | owner / host | `{ "id" }` | known id; owner or host |
+| `map.move` | host | `{ "id", "toIndex" }` | host only |
+| `map.status` | owner / host | `{ "id", "status" }` | owner or host |
+| `map.location` | owner / host | `{ "id", "location" }` | owner or host |
+| `queue.mode` | host | `{ "mode" }` | host only |
+| `queue.advance` | host | `{ "hostOverride": bool }` | host only |
+| `state.set` | host | `{ "to", "force": bool, "reason" }` | host only |
+| `participant.add` | host | `{ "name", "world" }` (player without LootKitty) | host only; room not full |
+| `participant.remove` | host | `{ "key" }` | host only |
+| `participant.move` | host | `{ "from", "to" }` | host only |
+| `host.transfer` | host | `{ "memberId" }` | host only; target is a member. Stored and broadcast as `host.change` (with the commandId) |
+| `member.join` | relay | `{ "memberId", "name", "world" }` | — |
+| `member.leave` | relay / member | `{ "memberId" }` | a member may leave themselves |
+| `host.change` | relay | `{ "memberId" }` | — |
+
+Host migration: if the host is disconnected for 60 s while another member is connected, the relay promotes the
+connected member who joined earliest and emits `host.change`. If the host leaves (`member.leave`), the earliest-joined
+remaining member is promoted at once.
+
+Rules the relay applies to every command:
+- A `commandId` already in the log is ignored (the client got the event through `welcome` or `resync`).
+- Before `session.import`, only `session.import` and `member.leave` are accepted (`invalid`).
+- Map ids are never reused, even after `map.remove`. Clients derive the id of an auto-added map from
+  session id, owner, map type and how many such maps the owner finished, so adding the same held map twice is one map.
+- At most 10,000 events per session (`quota`); start a new session after that.
+- Client-side rules (allowed state changes, the 8-player cap, a map being run) are checked when applying, identically
+  on every client: an event that fails there changes nothing anywhere.
+
+Worked examples (event logs and the state every client derives): `apply` in `protocol/test-vectors.json`.
+
+## Finding the party's session (no code)
+
+All three are `POST` with a JSON body; `{partyKey}` is 64 lower-case hex characters.
+
+- Party key = SHA-256 of `lootkitty-party-v1|<leader name>@<leader world>`; member hash = SHA-256 of
+  `lootkitty-member-v1|<name>@<world>` (names as the game's party list shows them). The relay never sees names.
+- `/v1/party/{partyKey}/register` `{ "code", "token", "roster": [memberHash, …] }`: only the current host of a live
+  session (checked with its token). One entry per party; a different session can't replace a live entry (`409`) until
+  it expires 15 minutes after the last refresh. The host refreshes every 5 minutes and when the roster or leader changes.
+- `/v1/party/{partyKey}/lookup` `{ "member": memberHash }` → `{ "code" }` if there is a live entry and the hash is on
+  its roster, else `404`. Clients ask every 20 s for 5 minutes after their party changed, then every minute until
+  30 minutes, then every 3 minutes, and only while in a party without a session.
+- `/v1/party/{partyKey}/unregister` `{ "code", "token" }`: the host, or anyone once the session ended.
+- A session that ended (`session.end`) accepts no more joins (`not_found`).
+
+## Privacy
+
+Sent: character name and world, session actions (maps, queue, votes), hashes of party members' names (directory), and later (Phase 4) zone and an opted-in
+distance to the treasure. Never sent: chat, account data, other characters, movement history. Nothing is sent until the player accepts the one-time notice (or ticks "Allow
+multiplayer sessions" in Settings). Name and world are not verified by the relay; the session
+code is the access control.

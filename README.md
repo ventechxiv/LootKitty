@@ -1,0 +1,57 @@
+# LootKitty
+
+*Find treasure. Make gil. Blame the kitty.*
+
+A Dalamud plugin for treasure map nights with your party. **Testing build (0.1.0.0)**: expect rough edges, and please
+report what you find.
+
+## Install (testers)
+
+1. In game: `/xlsettings` → **Experimental** → **Custom Plugin Repositories**, add
+   `https://raw.githubusercontent.com/ventechxiv/DalamudPlugins/main/repo.json`, tick **Enabled**, **Save and Close**.
+2. `/xlplugins` → **All Plugins** → search **LootKitty** → **Install**.
+3. `/lk` opens the window.
+
+If you loaded a test zip as a dev plugin before, remove it first (`/xlsettings` → Experimental → Dev Plugin Locations).
+
+## What works
+
+- **Map queue that fills itself.** Decipher a map and it's added; open it from Key Items once and the exact spot is read
+  from the map window. Queue modes: manual order, round robin, random, zone optimised, owner priority.
+- **Kitty Express.** The nearest unlocked aetheryte to the treasure, a one-click teleport (only when you click), and the
+  map flag once you arrive.
+- **Party sessions.** In a party, start a session: party members with LootKitty join it automatically and their maps
+  appear in the shared queue. The host orders the queue and moves the party on. A session code works for anyone outside
+  the party.
+- Session history, debug window (`/lk debug`).
+
+Not built yet (later versions): Lost Kitty, Door Democracy, loot and profit tracking, leaderboards, recap.
+
+LootKitty never moves, fights, digs, opens doors or rolls loot for you.
+
+## What gets sent (multiplayer)
+
+Nothing until you accept the one-time notice (Settings can turn it off again). Then, while you're in a session:
+your character name and world, what you do in the session (maps, queue, state), and hashed names of your party so only
+they can find the session. Never chat, account data, other characters or where you walk. The relay is a small
+Cloudflare Worker (`relay/`); the protocol is in `docs/protocol.md`.
+
+## Testing checklist
+
+See `docs/PROGRESS.md` ("In-game checks"). Most useful right now:
+1. In a party, one player starts a session; the others should join by themselves within about 20 seconds.
+2. Everyone's deciphered map should show up in everyone's queue.
+3. Cross-world parties: does the automatic join work? (Not verified yet.)
+
+Report problems with what you did, what you expected, and what happened; `/lk debug` → Copy helps.
+
+## Build
+
+.NET 10 SDK, `Dalamud.NET.Sdk/15.0.0`.
+- `dotnet build LootKitty.slnx` · `dotnet test LootKitty.slnx`
+- Relay: `cd relay; npm install; npm test`. Deploying: `docs/relay-deploy.md`.
+- A Release build produces `src/LootKitty.Plugin/bin/Release/LootKitty/latest.zip`.
+
+## Licence
+
+[MIT](LICENSE).

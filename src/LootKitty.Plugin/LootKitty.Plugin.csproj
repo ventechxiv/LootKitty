@@ -1,0 +1,17 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+
+  <PropertyGroup>
+    <Version>0.1.0.0</Version>
+    <AssemblyName>LootKitty</AssemblyName>
+    <RootNamespace>LootKitty.Plugin</RootNamespace>
+    <Description>Multiplayer treasure map companion. Find treasure. Make gil. Blame the kitty.</Description>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LootKitty.Core\LootKitty.Core.csproj" />
+  </ItemGroup>
+
+</Project>

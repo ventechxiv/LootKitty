@@ -1,0 +1,172 @@
+# LootKitty progress
+
+Design, feasibility matrix, relay options and roadmap: [feasibility.md](feasibility.md).
+
+## Phase 1 — Foundation (built 2026-12-06; in-game check passed)
+
+Build: `dotnet build LootKitty.slnx -c Debug`: 0 warnings, 0 errors. Tests: `dotnet test LootKitty.slnx`: **51 passed**.
+
+### Done
+- Solution: `LootKitty.Core` (no Dalamud), `LootKitty.Plugin` (Dalamud.NET.Sdk 15.0.0), `LootKitty.Core.Tests` (xunit v3).
+- Game-data investigation (reflection + Lumina against game 2026.11.25), results in feasibility.md §1.
+- Treasure catalog from `TreasureHuntRank` + `TreasureSpot` → `Level`: every map type and every spot with exact map coordinates (29 ranks, Leather → Gargantuaskin). Degrades to manual entry if a game update breaks the sheets.
+- World→map coordinate conversion, tested against Dalamud's own `MapUtil` output.
+- Shared session state machine (12 states, rule table, host override recorded as override, full transition log).
+- Session engine: queue (add / remove / reorder / status correction / advance with dungeon guard and host override), participants (max 8, manual players without the plugin), destination revisions (stale-button protection), event log with unique ids + per-origin sequence numbers + deduplication.
+- Persistence: versioned JSON with atomic writes, migrations, corrupt files kept aside, newer-schema files left untouched. Active session survives plugin reload / game restart; ended sessions go to `history/`.
+- Settings with privacy defaults off.
+- Main window, 9 tabs, charcoal/gold/pink theme. Working now: Dashboard, Map Queue, Party (manual + "add everyone in my party"), Session History, Settings. Kitty Express, Door Democracy, Profit Tracker, Leaderboards show a labelled "Not built yet · Phase N" notice, no fake controls.
+- Debug window (`/lk debug`): capability probe, session transitions and events, categorised log, treasure catalog browser.
+- Commands: `/lootkitty`, `/lk`, `/lk express|lost|queue|vote|profit|ranks|recap|debug|probe`. `/lk flag` says Phase 2.
+
+### In-game checks for Phase 1 (please run)
+1. Dev-load `src/LootKitty.Plugin/bin/Debug/LootKitty.dll`. `/lk` opens the window; all 9 tabs draw.
+2. Start a session, add two maps (Map Queue), press **Next map**, reload the plugin: the session, queue and state come back.
+3. **End session** → Session History lists it.
+4. `/lk probe` and report the Capability probe lines, especially:
+   - **Deciphered map**: after deciphering a map, does the key item show up? (expected: "Br'aaxskin Treasure Map (key item 2003563…)")
+   - **Map agent / markers**: open the deciphered map from Key Items, re-run. Which line carries the treasure location (a temp marker, an event marker, or nothing)?
+   - **Coffer**: standing at a revealed coffer, does it match a spot within 5 yalms?
+   - **Party**: in a party, do members' territories appear, including members on other worlds?
+   - **Aetherytes**: count and gil cost present.
+
+These answers decide how much of Phase 2 location detection is automatic.
+
+### Probe results, 2026-12-06 (Il Mheg, Zonureskin map, same-world party)
+- Plugin loads; catalog 28 map types, 1005 spots, 0 problems.
+- **Deciphered map: confirmed.** Key item 2002664 → Zonureskin (rank 18) detected in Key Items.
+- **Coffer → spot: confirmed.** Coffer at world -430.0, -45.0 matched Zonureskin spot 26 (12.9, 20.6) within 5 yalms. The same spot is also used by the Ostensibly Special rank, so the held key item has to decide between them.
+- **Party zones: confirmed** for same-world members. Cross-world is still untested.
+- **Aetherytes: 110 listed with gil cost**, but the list includes housing entries (e.g. "Estate Hall (Private)"). Phase 2 must filter those out.
+- **Conditions:** `BoundByDuty=True` at the overworld treasure coffer. It can't be used on its own to mean "inside a dungeon". It may help detect treasure combat.
+- **Map flag** at world -413.4, -55.8 (icon 60561), about 20 yalms from the coffer. Not yet known whether the player or the game placed it.
+- **Second run (Leather map, opened from Key Items, no flag placed):** opening the map switched `AgentMap.SelectedTerritoryId` from 816 to 138 (Western La Noscea, the map's zone). None of the 47 map markers lie on any of the 3 Leather spots in that zone, so `AgentMap` gives the **zone** but not the spot. The red X exists only in the treasure-map window.
+- **Flag slot is stale:** `FlagMarkerCount` stayed 1 with no flag visible. It must not be read as "a flag is set".
+- **Bug fixed:** Leather showed as "rank 0". Rank 0 is an empty duplicate row sharing the key item, so the catalog now prefers the rank that has spots (test added).
+- **Next probe:** dumps the treasure-map window's node layout to find where the X is drawn, and lists the candidate spots in the selected zone.
+- **Third run (TreasureMap window open, Limsa):** the window's addon name is `TreasureMap` (240×216, 17 nodes). Node 2 is a 32×32 image at 103,88, almost certainly the X, and it sits at the window centre, so the X's position does not encode the spot. Image nodes 11/12/14/15 (190×160 and 224×200) hold the map picture. Next probe dumps their texture file and U/V crop to see whether the crop identifies the spot. The zone selection (138) persisted, and candidates listed correctly: #21 (34.3,28.1), #22 (24.7,23.6), #23 (30.5,27.0).
+- **Fourth run: exact spot SOLVED before travel.** The `TreasureMap` window's map image (node 14) loads the zone map texture `ui/map/s1f4/00/s1f400_m.tex` (2048×2048) cropped at U/V 1088,1050, 190×160, and the X sits exactly at the crop centre. Crop centre 1183,1130 → world 159,106 = Leather spot #22 (world 160,106). `TreasureMapWindowResolver` (Core) does this: texture path → `Map.Id` (unique among all 46 treasure maps, checked in game data) → world position → nearest spot. Within 6 y it is Confirmed; up to 25 y it is a Candidate; beyond that, no guess. The probe now prints a "Spot from map" line. Tested against the real reading. Second map confirmed in game: Ophiotauroskin (rank 24), Elpis `n5f1/00` (size factor 95), matched spot 7 at 0.9 y → Confirmed.
+- **Player note:** clicking the mini map opens the big in-game map of the zone, but the game places **no flag**. LootKitty's "Place flag" button fills that gap.
+- **Earlier open question:** whether opening the deciphered map exposes the spot *before* travelling. Only the last run was visible, so the earlier runs were lost. The probe now appends every run to `probe-log.txt` and has a Copy button.
+
+### Phase 1 in-game check: passed 2026-12-06
+User confirmed: all 9 tabs draw; the session survived a plugin reload; ending it moved it to history (file checked: `history/20261206-213554_….json`, state SessionCompleted, players and map present).
+
+## Phase 2 (part 1) — automatic map entry (built 2026-12-06; in-game check passed)
+Requested by the user: the queue should fill itself when people open their own maps.
+- `MapDetectionService` checks about once a second while a session is active:
+  - Holding a deciphered map → it is added to the queue under your name, with the spot unknown.
+  - Opening it from Key Items → the spot is read from the `TreasureMap` window and filled in.
+- Rules (`MapAutoFill`, 12 tests):
+  - Idempotent: repeated checks change nothing.
+  - A spot confirmed from the game replaces a hand-picked one. A "likely" spot never overwrites anything or adds a duplicate.
+  - A map you removed or skipped is not added back while you still hold it. Exception: after a plugin reload, a removed map may be added back once.
+  - A finished map with the same spot is not queued again.
+  - Other players' entries are never touched.
+- Party members' maps fill in automatically only with multiplayer sync (Phase 3). Until then they are added by hand ("Add a map by hand"). (Done in Phase 3.)
+- Settings: "Add my deciphered map to the queue automatically" and "Show LootKitty notices in my chat log" (local only), both on by default.
+- Tests: 73 passing.
+
+## Phase 2 — rest of map management (built 2026-12-06; in-game check PASSED 2026-12-06)
+User confirmed every check in the list below works in game, including automatic map entry, teleport, auto-flag, the in-zone flag button, combat greying, queue modes and drag-and-drop, and typed coordinates.
+Build: 0 warnings, 0 errors. Tests: **98 passed**.
+
+### Done
+- **Aetheryte positions from game data** (verified): `Aetheryte.Level` doesn't resolve, so positions come from `MapMarker` rows (DataType 3, DataKey = aetheryte id, row = `Map.MapMarkerRange`). 107 of 108 found; the missing one is an empty row. Zones without an aetheryte use `TerritoryType.Aetheryte` (Hinterlands → Idyllshire, the only treasure zone affected).
+- **AetheryteResolver**: nearest *unlocked* aetheryte in the treasure's zone by straight-line map distance. It says when a closer one is locked, falls back to the nearest locked one with a warning, and remembers a per-zone override. The unlocked list and listed gil cost come from the player's teleport list, with housing entries filtered out.
+- **TravelAdvisor**: already in the zone → Place flag is the main button and "Teleport anyway" is secondary. Teleport is disabled, with a stated reason, during combat, loading, cutscenes, duties or treasure events, while casting, while the party is still inside the current map, or when the aetheryte is locked.
+- **Teleport** (`Telepo.Teleport`), **Place flag** (`AgentMap.SetFlagMapMarker`), **Open map** (`AgentMap.OpenMapByMapId`), **Copy coordinates**. Each happens only on a click.
+  - The Teleport button carries the destination revision it was drawn for and refuses if the destination changed.
+  - Auto-flag after teleport: only once the destination zone has loaded, and only if the destination is unchanged (setting, on by default).
+  - `/lk flag` flags the current destination.
+- **Kitty Express tab** (full) and **Dashboard block** (compact): map owner, type, zone, coordinates with confidence, aetheryte with distance and listed cost, queue position, alternatives with "Use this" / "Teleport", and party arrival ("kitties in zone x/y, near the treasure n (approx.)"). Arrival comes from the game's own party list, so it works for members without LootKitty.
+- **Notices** (local chat only, rate-limited, playful or neutral): next stop, waiting for a location, already in the zone, end of queue, arrived and flag placed. They are not shown while loading, in a cutscene, in a duty, or while the party is still in the current map; they appear once the player is free.
+- **Queue modes**: Manual order, Round robin, Random (deterministic, so every client will pick the same map), Zone optimized, Owner priority. Party order can be changed on the Party tab.
+- **Drag-and-drop** reordering by the row number. The current map's number is gold, the next pick's pink.
+- **Typed coordinates** in "Add a map by hand", e.g. from a chat map link. Coordinates within 1.0 of a known spot snap to it; otherwise the typed point is kept with its world position.
+
+### In-game checks for Phase 2 (please run)
+1. With your own map auto-added and opened (spot confirmed), Kitty Express shows the zone, coordinates and an aetheryte with distance and gil cost.
+2. From another zone, **Teleport** goes to that aetheryte. After loading, the flag appears on the map.
+3. Already in the zone: the main button is **Place treasure flag**, and it places the flag.
+4. **Open map** and **Copy coordinates** work.
+5. In combat, Teleport is greyed out with "Can't teleport in combat."
+6. Queue: drag a row by its number; switch modes and watch the pink "next pick" change.
+7. Add a map by typed coordinates, near a real spot and far from one.
+8. **Open question:** is `BoundByDuty` still set after the coffer is opened and looted in the overworld? If yes, Teleport stays greyed out until it clears. Report what you see.
+
+### Known issues / limitations
+- Aetheryte choice uses straight-line map distance. The game has no terrain or path data, so the per-zone override covers bad picks.
+- Gil cost is the *listed* price. The actual amount paid (tickets, discounts) is recorded in Phase 6.
+- "Near the treasure" uses party positions the client already has (same zone). Synced, labelled positions come in Phase 4.
+- Other players' maps fill in automatically only after Phase 3. (Done in Phase 3.)
+- Queue order changes use Up/Dn buttons; drag-and-drop and queue modes are Phase 2.
+- Session state changes are manual until detection lands (Phases 2–5).
+- Persistence is JSON, not SQLite (reason in feasibility.md §5).
+
+### Decisions
+- No image matching: the game data has every spot, so location = choose among the zone's spots (or auto-detect if the probe confirms a source).
+- Core never references Dalamud; game reads stay on the framework thread.
+- Simulated sessions only in Development mode, labelled `[SIMULATED SESSION]`, never counted in lifetime stats.
+
+## Phase 3 — multiplayer sync (built 2026-12-06; relay deployed 2026-12-06 at https://lootkitty-relay.lootkitty.workers.dev; in-game check pending)
+
+### Done
+- Protocol v1: `docs/protocol.md`; shared test vectors `protocol/test-vectors.json` (permissions, session codes, event logs → state), run by both the C# and the TypeScript tests.
+- Core `Sync/`: `SessionOps` applies relay events deterministically (time from the event, ids from the command); `SyncSession` (hello/welcome, strict `seq` order, gap buffering + `resync`, duplicate events ignored, unconfirmed commands resent after reconnect, full reset rebuild); `SyncConnection` (WebSocket, reconnect 1 s → 30 s backoff, ping every 30 s, network on a background task, session work pumped on the framework thread); `RelayApi` (create session, codes, URLs).
+- `ISessionActions`: local sessions apply at once, multiplayer sessions send commands. UI, map detection and Kitty Express go through it, so every change is the same in both modes. Host-only and owner-only actions are refused locally with a reason (and again by the relay).
+- Auto-fill in multiplayer: each player's own LootKitty adds their map; map ids are derived from session, owner and map type, so a map added twice before the relay answers is one map.
+- Engine: members (`Participant.MemberId`), host from `host.change`, `Import` of the host's local session (queue, order, mode, state, hand-added players), `SessionData.Sync` (code, token, last seq) saved with the session.
+- Relay `relay/` (TypeScript, Cloudflare Worker + SQLite Durable Object, one per session code): `rules.ts` (permissions), `room.ts` (ordering, members, tokens stored hashed, host migration after 60 s, host leave hands over at once, 20 commands / 10 s, 16 KiB frames (64 KiB import), 10,000 events, idle rooms deleted after 12 h), `store.ts` (SQLite / memory), `index.ts` (Worker + Durable Object with hibernation and runtime ping/pong). Few storage writes per change (free-plan row limits).
+- Plugin: Dashboard → Multiplayer: consent button, create (shares the running local session) or join by code, code + copy, online/offline status, unsent count, players with online dots, make host, leave (host: "Leave, keep it going"), end for everyone. Settings: relay address. Party tab marks LootKitty members and who is offline; members can't be removed by hand (they leave themselves). Restored multiplayer sessions reconnect after login.
+- Tests: C# 150 (8 simulated clients via an in-memory relay: reordering + duplicated frames over 5 seeds, lost connection with a command in flight, offline changes, catch-up without reset, plugin reload, relay reset, host migration, refused non-host commands, leave, 9th player, same name twice; shared vectors; and an end-to-end test with 8 real WebSocket clients against `wrangler dev`, run when `LOOTKITTY_RELAY` is set). Relay: 52 vitest tests (vectors, ordering, dedup, import, 8-player cap, reconnect, resync, migration, transfer, rate limit, size limits, hibernation reload, idle deletion).
+
+### To do by the owner
+- Done 2026-12-06: relay deployed with the owner's Cloudflare account; address built in (`RelayDefaults.Url`). Redeploy after relay changes: `docs/relay-deploy.md`.
+
+### In-game checks for Phase 3 (please run)
+Solo, with `npm run dev` in `relay/` and Settings → Relay address `http://127.0.0.1:8787`:
+1. Start a local session, add a map. Dashboard → Multiplayer → Allow, then "Share this session". A code appears, status online, "You are the host", the queue is unchanged.
+2. Decipher / open a map: it is added once (Map Queue), as before.
+3. Reload the plugin: the session comes back, reconnects (online) and you are still the only player and host.
+4. End for everyone: it appears in Session History.
+With the deployed relay and a friend:
+5. They join with the code: both see the same queue and players; their map is added by their LootKitty and shows up for you.
+6. They try to reorder the queue: refused with "Only the host can…". You press Next map: both see the same current map; Kitty Express works for both.
+7. Make them host, then "Leave, keep it going": the session continues for them.
+
+### Known limitations
+- (Superseded 2026-12-06 by automatic party sessions below; the code still works for players outside the party.)
+- The relay trusts the name and world a client sends; the session code is the access control.
+- Sharing a local session carries its queue, order, mode, state and players, not its state-change history.
+- Switching characters while in a multiplayer session is not handled; leave first.
+- Rate limit and quota errors show as a message; there is no usage counter in the plugin (use the Cloudflare dashboard).
+
+## Phase 3b — automatic party sessions (built 2026-12-06; relay redeployed 2026-12-06, end-to-end test passed against it; in-game check pending)
+
+Owner's request: in a party, starting a session should just be multiplayer, with no code and no repeated consent.
+
+### Done
+- One-time notice (first time LootKitty would use the relay): what is sent, "OK, play together" / "Not now". After OK, consent is on for good (Settings can turn it off). New setting "Use multiplayer automatically in a party" (on by default).
+- Start session in a party: joins the party's running session if there is one, otherwise starts a session and shares it (you're host).
+- Party members without a session find the party's session and join it automatically: lookups every 20 s for 5 min after the party changes, then every minute until 30 min, then every 3 min.
+- Relay party directory (`relay/src/directory.ts`, Durable Object `PartyDirectoryObject`, migration v2): key = hash of the leader's name and world, roster = hashes of the members; only the host can register (token checked by the session room), only roster members get the code, entries expire 15 min after the last refresh. Ended sessions refuse new joins.
+- Tests: relay 57 (directory: roster check, conflicts, expiry, unregister; ended rooms); C# 153 including the end-to-end directory check against `wrangler dev`.
+
+### To do by the owner
+- Done 2026-12-06: relay redeployed with the party directory.
+
+### In-game checks (with a party member who has the same build)
+1. Solo first: start a session out of a party: plain local session, no notice.
+2. In the party, you press Start session: the notice appears once; OK. The Dashboard shows a multiplayer session with you as host and "Session shared with the party".
+3. Your party member (no session running) gets the notice ("…party is running a LootKitty session. Join it?"); after OK they are in your session within about 20 s; their map appears in your queue.
+4. Both reload the plugin: both reconnect to the same session, no notice again.
+5. End for everyone, then start again: the party member joins the new session by themselves.
+
+### Known limitations
+- Cross-world parties: the Dalamud party list may be empty for them, so the automatic part may not trigger; the code still works. Needs an in-game check.
+- If two players in the party press Start at the same moment, two sessions can exist; the second can't register for the party (its Dashboard says so).
+- A player who leaves a party session (or says "Not now") is not pulled back into that same session automatically.
+
+## Pending
+- Phase 4 — Lost Kitty. Phase 5 — Door Democracy, Lucky/Unlucky. Phase 6 — loot, Universalis, profit, leaderboards, recap. Phase 7 — overlay, notifications, polish, packaging.

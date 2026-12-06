@@ -1,0 +1,226 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { Conn, HOST_GRACE_MS, IDLE_DELETE_MS, Room } from "../src/room";
+import { MemoryStore } from "../src/store";
+
+class FakeConn implements Conn {
+  memberId: string | null = null;
+  open = true;
+  frames: any[] = [];
+  constructor(private readonly world: World) {}
+  setMember(id: string) { this.memberId = id; }
+  send(text: string) { if (this.open) this.frames.push(text === "pong" ? text : JSON.parse(text)); }
+  close() { if (!this.open) return; this.open = false; this.world.room.onClose(this); }
+  take(type?: string) { const f = this.frames.filter((x) => !type || x.type === type); this.frames = []; return f; }
+}
+
+class World {
+  now = Date.UTC(2026, 11, 6, 20);
+  store = new MemoryStore();
+  conns: FakeConn[] = [];
+  room!: Room;
+  tokens = 0;
+  constructor() { this.reload(); }
+  /** A new Room over the same storage: what happens when the Durable Object wakes from hibernation. */
+  reload() {
+    this.room = new Room(this.store, {
+      now: () => this.now,
+      newToken: () => `token-${++this.tokens}`,
+      hash: async (t) => `h(${t})`,
+      connections: () => this.conns.filter((c) => c.open),
+    });
+  }
+  async connect(name: string, opts: { token?: string | null; lastSeq?: number; world?: string } = {}) {
+    const c = new FakeConn(this);
+    this.conns.push(c);
+    await this.room.onMessage(c, JSON.stringify({ v: 1, type: "hello", name, world: opts.world ?? "Lamia", token: opts.token ?? null, lastSeq: opts.lastSeq ?? 0 }));
+    return c;
+  }
+  async command(c: FakeConn, op: string, args: object, commandId = crypto.randomUUID()) {
+    await this.room.onMessage(c, JSON.stringify({ v: 1, type: "command", commandId, op, args }));
+    return commandId;
+  }
+}
+
+const snapshot = (participants: { name: string; world: string }[] = [{ name: "Nyxxie", world: "Lamia" }]) => ({
+  sessionId: "5e551011-0000-4000-8000-000000000001", name: "Map night", startedUtc: "2026-12-06T19:00:00Z", state: "Preparing",
+  mode: "ManualOrder", currentEntryId: null, destinationRevision: 0, participants,
+  queue: [{ id: "AAAAAAAA-0000-4000-8000-000000000001", owner: "Astraea" }],
+});
+
+describe("room", () => {
+  let w: World;
+  beforeEach(() => {
+    w = new World();
+    w.room.init("5e551011-0000-4000-8000-000000000001", "Map night");
+  });
+
+  it("unknown room answers not_found", async () => {
+    const empty = new World();
+    const c = await empty.connect("Nyxxie");
+    expect(c.frames[0]).toMatchObject({ type: "error", code: "not_found" });
+    expect(c.open).toBe(false);
+  });
+
+  it("first member becomes host; welcome carries the log", async () => {
+    const host = await w.connect("Nyxxie");
+    const [welcome] = host.take("welcome");
+    expect(welcome).toMatchObject({ memberId: "m1", hostId: "m1", reset: true, token: "token-1" });
+    expect(welcome.events.map((e: any) => e.op)).toEqual(["member.join", "host.change"]);
+    expect(welcome.events[0].utc).toBe("2026-12-06T20:00:00.000Z");
+  });
+
+  it("orders commands, broadcasts to everyone, ignores resent command ids", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    const zoey = await w.connect("Zoey");
+    host.take(); zoey.take();
+    const id = await w.command(zoey, "map.add", { id: "bbbbbbbb-0000-4000-8000-000000000002", owner: "Zoey", rankId: 18, mapType: "x", location: null });
+    await w.command(zoey, "map.add", { id: "bbbbbbbb-0000-4000-8000-000000000002", owner: "Zoey", rankId: 18, mapType: "x", location: null }, id);
+    const a = host.take("event"), b = zoey.take("event");
+    expect(a).toEqual(b);
+    expect(a).toHaveLength(1);
+    expect(a[0]).toMatchObject({ seq: 5, commandId: id, actor: "m2", op: "map.add" });
+  });
+
+  it("refuses commands before the host shared the session", async () => {
+    const host = await w.connect("Nyxxie");
+    host.take();
+    await w.command(host, "queue.mode", { mode: "RoundRobin" });
+    expect(host.take()[0]).toMatchObject({ type: "error", code: "invalid" });
+  });
+
+  it("import registers hand-added players and map owners", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot([{ name: "Nyxxie", world: "Lamia" }, { name: "Astraea", world: "Lamia" }]) });
+    expect(w.room.manualPlayers).toEqual(["Astraea@Lamia"]);
+    expect(w.room.mapOwners.get("aaaaaaaa-0000-4000-8000-000000000001")).toBe("Astraea");
+    // Astraea installs LootKitty and joins: no longer counted twice.
+    await w.connect("Astraea");
+    expect(w.room.manualPlayers).toEqual([]);
+  });
+
+  it("caps the room at 8 players including hand-added ones", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot([{ name: "Nyxxie", world: "Lamia" }, { name: "Hand", world: "Added" }]) });
+    for (let i = 0; i < 6; i++) await w.connect(`P${i}`);
+    const ninth = await w.connect("Late");
+    expect(ninth.take()[0]).toMatchObject({ type: "error", code: "full" });
+  });
+
+  it("reconnect with token gets only missed events; same name without token while connected is taken", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    const zoey = await w.connect("Zoey");
+    const { token } = zoey.take("welcome")[0];
+    expect((await w.connect("Zoey")).take()[0]).toMatchObject({ type: "error", code: "taken" });
+    zoey.close();
+    await w.command(host, "queue.mode", { mode: "RoundRobin" });
+    const back = await w.connect("Zoey", { token, lastSeq: 4 });
+    const [welcome] = back.take("welcome");
+    expect(welcome).toMatchObject({ memberId: "m2", reset: false });
+    expect(welcome.events.map((e: any) => e.seq)).toEqual([5]);
+  });
+
+  it("resync resends events after lastSeq", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    host.take();
+    await w.room.onMessage(host, JSON.stringify({ v: 1, type: "resync", lastSeq: 1 }));
+    expect(host.take("event").map((e) => e.seq)).toEqual([2, 3]);
+  });
+
+  it("migrates the host after 60 s offline, to the earliest connected member", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    w.now += 1000;
+    const zoey = await w.connect("Zoey");
+    w.now += 1000;
+    await w.connect("Lily");
+    host.close();
+    w.now += HOST_GRACE_MS - 1;
+    w.room.alarm();
+    expect(w.room.hostId).toBe("m1");
+    w.now += 1;
+    w.room.alarm();
+    expect(w.room.hostId).toBe("m2");
+    expect(zoey.take("event").at(-1)).toMatchObject({ op: "host.change", args: { memberId: "m2" }, actor: "relay" });
+  });
+
+  it("host leaving hands over at once; leaver's socket closes", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    const zoey = await w.connect("Zoey");
+    await w.command(host, "member.leave", { memberId: "m1" });
+    expect(host.open).toBe(false);
+    expect(w.room.hostId).toBe("m2");
+    expect(zoey.take("event").map((e) => e.op)).toEqual(["member.leave", "host.change"]);
+  });
+
+  it("host transfer is an event everyone applies", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    await w.connect("Zoey");
+    host.take();
+    await w.command(host, "host.transfer", { memberId: "m2" });
+    expect(host.take("event")[0]).toMatchObject({ op: "host.change", args: { memberId: "m2" }, actor: "m1" });
+    expect(w.room.hostId).toBe("m2");
+  });
+
+  it("rate limits 20 commands per 10 s per connection", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    host.take();
+    for (let i = 0; i < 25; i++) await w.command(host, "queue.mode", { mode: "RoundRobin" });
+    expect(host.take("error").filter((e) => e.code === "rate_limited")).toHaveLength(6); // import + 19 more fit
+    w.now += 10_001;
+    await w.command(host, "queue.mode", { mode: "ManualOrder" });
+    expect(host.take("error")).toHaveLength(0);
+  });
+
+  it("rejects oversized and malformed frames", async () => {
+    const host = await w.connect("Nyxxie");
+    host.take();
+    await w.room.onMessage(host, "not json");
+    await w.room.onMessage(host, JSON.stringify({ v: 1, type: "command", commandId: "x", op: "queue.mode", args: { pad: "x".repeat(17 * 1024) } }));
+    await w.room.onMessage(host, JSON.stringify({ v: 2, type: "hello" }));
+    expect(host.take().map((f) => f.code)).toEqual(["invalid", "too_large", "invalid"]);
+  });
+
+  it("survives hibernation: state comes back from storage", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    await w.connect("Zoey");
+    w.reload();
+    expect(w.room.hostId).toBe("m1");
+    expect(w.room.imported).toBe(true);
+    await w.connect("Lily");
+    expect(w.room.members.map((m) => m.memberId)).toEqual(["m1", "m2", "m3"]);
+  });
+
+  it("deletes the room after 12 h idle with nobody connected", async () => {
+    const host = await w.connect("Nyxxie");
+    host.close();
+    w.now += IDLE_DELETE_MS;
+    expect(w.room.alarm()).toBeNull();
+    expect(w.store.meta).toBeNull();
+  });
+});
+
+describe("room: ended sessions and host check", () => {
+  it("refuses joins after session.end and reports the host token", async () => {
+    const w = new World();
+    w.room.init("5e551011-0000-4000-8000-000000000001", "Map night");
+    const host = await w.connect("Nyxxie");
+    const { token } = host.take("welcome")[0];
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    const zoey = await w.connect("Zoey");
+    const zoeyToken = zoey.take("welcome")[0].token;
+    expect(await w.room.isHost(token)).toBe(true);
+    expect(await w.room.isHost(zoeyToken)).toBe(false);
+    await w.command(host, "session.end", {});
+    expect(w.room.ended).toBe(true);
+    expect(await w.room.isHost(token)).toBe(false);
+    const late = await w.connect("Lily");
+    expect(late.take()[0]).toMatchObject({ type: "error", code: "not_found" });
+  });
+});

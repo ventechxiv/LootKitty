@@ -1,0 +1,334 @@
+using System.Collections.Concurrent;
+using LootKitty.Core.Diagnostics;
+using LootKitty.Core.Persistence;
+using LootKitty.Core.Sessions;
+using LootKitty.Core.Settings;
+using LootKitty.Core.Sync;
+using Dalamud.Plugin.Services;
+
+namespace LootKitty.Plugin;
+
+/// <summary>
+/// Owns the one active session and keeps it on disk: saved after every change, restored on load, archived to history
+/// when it ends. A session is either local (changes apply at once) or multiplayer (changes go through the relay, see
+/// <see cref="SyncSession"/>); the rest of the plugin uses <see cref="Engine"/> to read and <see cref="Actions"/> to change.
+/// </summary>
+internal sealed class SessionController : IDisposable
+{
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+
+    private readonly SessionRepository repository;
+    private readonly IPlayerState playerState;
+    private readonly IFramework framework;
+    private readonly IPluginLog pluginLog;
+    private readonly LootKittySettings settings;
+    private readonly DebugLog log;
+    private readonly string origin = $"local-{Guid.NewGuid():N}";
+    private readonly ConcurrentQueue<Action> onFramework = new();
+    private SessionEngine? localEngine;
+    private SyncConnection? connection;
+    /// <summary>Connect as soon as a character is logged in (restored sessions load before login).</summary>
+    private bool wantConnection;
+
+    public SessionController(SessionRepository repository, IPlayerState playerState, IFramework framework, LootKittySettings settings, IPluginLog pluginLog, DebugLog log)
+    {
+        this.repository = repository;
+        this.playerState = playerState;
+        this.framework = framework;
+        this.settings = settings;
+        this.pluginLog = pluginLog;
+        this.log = log;
+        Restore();
+        framework.Update += OnUpdate;
+    }
+
+    /// <summary>The live session (read it; change it through <see cref="Actions"/>).</summary>
+    public SessionEngine? Engine => Sync?.Engine ?? localEngine;
+    public SyncSession? Sync { get; private set; }
+    public ISessionActions? Actions { get; private set; }
+    public bool IsMultiplayer => Sync is not null;
+    /// <summary>A create/join request is on its way.</summary>
+    public bool Busy { get; private set; }
+    public string? LastMessage { get; set; }
+
+    /// <summary>"Name@World" of the local player, or a placeholder before login.</summary>
+    public string LocalKey => playerState.IsLoaded ? $"{playerState.CharacterName}@{WorldName}" : "You";
+    public string LocalName => playerState.IsLoaded ? playerState.CharacterName : "You";
+    private string WorldName => playerState.HomeWorld.ValueNullable?.Name.ExtractText() ?? "";
+
+    /// <summary>The relay to use: the player's own setting, else the built-in one (none until it is deployed).</summary>
+    public string RelayUrl => string.IsNullOrWhiteSpace(settings.RelayUrl) ? RelayDefaults.Url : settings.RelayUrl.Trim();
+
+    public void Dispose()
+    {
+        framework.Update -= OnUpdate;
+        connection?.Dispose();
+    }
+
+    private void OnUpdate(IFramework _)
+    {
+        while (onFramework.TryDequeue(out var a)) a();
+        if (wantConnection && connection is null && Sync is not null && playerState.IsLoaded) Connect();
+        connection?.Pump();
+        if (Sync is null) return;
+        if (Sync.Data.State == SessionState.SessionCompleted) FinishMultiplayer("The host ended the session.");
+        else if (Sync.Status == SyncStatus.Closed) FinishMultiplayer(Sync.CloseReason ?? "Left the multiplayer session.");
+    }
+
+    // ---- Local ---------------------------------------------------------------------------------------------------
+
+    private void Restore()
+    {
+        var r = repository.LoadCurrent();
+        if (r.Status is LoadStatus.Corrupt or LoadStatus.TooNew)
+        {
+            pluginLog.Warning("Active session not restored: {Message}", r.Message);
+            log.Add(DebugCategory.Persistence, $"Active session not restored: {r.Message}");
+            LastMessage = r.Message;
+        }
+        if (r.Value is null) return;
+        if (r.Value.Sync is not null)
+        {
+            AttachSync(new SyncSession(r.Value, LocalName, WorldName, TimeProvider.System, log), connect: settings.MultiplayerConsent);
+            if (!settings.MultiplayerConsent) LastMessage = "Multiplayer session paused: allow multiplayer in Settings to reconnect.";
+        }
+        else
+        {
+            AttachLocal(new SessionEngine(r.Value, origin, TimeProvider.System, log));
+        }
+        log.Add(DebugCategory.Persistence, $"Restored session {r.Value.Name} ({SessionStateRules.Label(r.Value.State)}, {r.Value.Queue.Count} maps{(r.Value.Sync is null ? "" : ", multiplayer")})");
+    }
+
+    public void Start(string name, bool simulated)
+    {
+        if (Engine is { IsActive: true } || Sync is not null) return;
+        var me = new Participant { Name = LocalName, World = WorldName };
+        AttachLocal(SessionEngine.StartNew(string.IsNullOrWhiteSpace(name) ? "Map night" : name.Trim(), me, simulated, origin, TimeProvider.System, log));
+        Save();
+    }
+
+    /// <summary>Local session: ends it. Multiplayer: the host ends it for everyone, others leave.</summary>
+    public void End()
+    {
+        if (Sync is not null)
+        {
+            Show(Actions!.End());
+            return;
+        }
+        if (localEngine is null) return;
+        localEngine.End(LocalKey);
+        Archive(localEngine.Data);
+        localEngine.Changed -= Save;
+        localEngine = null;
+        Actions = null;
+        repository.ClearCurrent();
+    }
+
+    /// <summary>Multiplayer, host: leave without ending it; the earliest-joined player becomes host.</summary>
+    public void Leave()
+    {
+        if (Sync is null) return;
+        Show(Sync.Send(Ops.MemberLeave, new System.Text.Json.Nodes.JsonObject { ["memberId"] = Sync.MemberId }));
+    }
+
+    private void AttachLocal(SessionEngine engine)
+    {
+        localEngine = engine;
+        engine.Changed += Save;
+        Actions = new LocalSessionActions(engine, () => LocalKey);
+    }
+
+    // ---- Multiplayer ---------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Creates a multiplayer session on the relay. The current local session (if any) becomes its starting point:
+    /// queue, order, mode and hand-added players are shared; history stays on this PC.
+    /// </summary>
+    public void CreateMultiplayer(string name)
+    {
+        if (!CanGoOnline(out var baseUri)) return;
+        var snapshot = localEngine is { IsActive: true } local ? SessionSnapshot.From(local.Data) : null;
+        var sessionName = snapshot?.Name ?? (string.IsNullOrWhiteSpace(name) ? "Map night" : name.Trim());
+        Busy = true;
+        LastMessage = "Creating multiplayer session…";
+        Task.Run(async () =>
+        {
+            try
+            {
+                var created = await RelayApi.CreateSessionAsync(Http, baseUri, sessionName, CancellationToken.None).ConfigureAwait(false);
+                onFramework.Enqueue(() => OnCreated(created, snapshot, sessionName));
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
+            {
+                onFramework.Enqueue(() =>
+                {
+                    Busy = false;
+                    LastMessage = "Couldn't create a multiplayer session: " + ex.Message;
+                    log.Add(DebugCategory.Sync, LastMessage);
+                });
+            }
+        });
+    }
+
+    private void OnCreated(CreatedSession created, SessionSnapshot? snapshot, string name)
+    {
+        Busy = false;
+        if (Sync is not null) return;
+        snapshot ??= SessionSnapshot.From(new SessionData
+        {
+            Name = name, StartedUtc = DateTimeOffset.UtcNow, State = SessionState.Preparing,
+            Participants = [new Participant { Name = LocalName, World = WorldName }],
+        });
+        if (localEngine is not null)
+        {
+            // The local session continues as the shared one; its history file is replaced by the multiplayer copy.
+            localEngine.Changed -= Save;
+            localEngine = null;
+        }
+        var data = SyncSession.NewData(RelayUrl, created.Code);
+        data.Name = name;
+        AttachSync(new SyncSession(data, LocalName, WorldName, TimeProvider.System, log, snapshot), connect: true);
+        LastMessage = $"Multiplayer session created. Share the code {FormatCode(created.Code)} with your party.";
+        Save();
+    }
+
+    public void JoinMultiplayer(string codeInput)
+    {
+        if (!CanGoOnline(out _)) return;
+        if (localEngine is { IsActive: true })
+        {
+            LastMessage = "End your local session first (or share it with Create instead).";
+            return;
+        }
+        if (RelayApi.NormalizeCode(codeInput) is not { } code)
+        {
+            LastMessage = "A session code is 8 letters and numbers, like K7QX-2MPA.";
+            return;
+        }
+        AttachSync(new SyncSession(SyncSession.NewData(RelayUrl, code), LocalName, WorldName, TimeProvider.System, log), connect: true);
+        LastMessage = $"Joining {FormatCode(code)}…";
+        Save();
+    }
+
+    /// <summary>Starts or stops the connection when the consent setting changes.</summary>
+    public void OnConsentChanged()
+    {
+        if (Sync is null) return;
+        if (settings.MultiplayerConsent && connection is null) Connect();
+        else if (!settings.MultiplayerConsent && connection is not null)
+        {
+            wantConnection = false;
+            connection.Dispose();
+            connection = null;
+            Sync.OnDisconnected("Multiplayer turned off in Settings");
+        }
+    }
+
+    private bool CanGoOnline(out Uri baseUri)
+    {
+        baseUri = null!;
+        if (!settings.MultiplayerConsent)
+        {
+            LastMessage = "Allow multiplayer sessions first (it's off until you agree).";
+            return false;
+        }
+        if (!playerState.IsLoaded)
+        {
+            LastMessage = "Log in to a character first.";
+            return false;
+        }
+        if (Sync is not null || Busy)
+        {
+            LastMessage = "Already in a multiplayer session.";
+            return false;
+        }
+        if (RelayApi.BaseUri(RelayUrl) is not { } u)
+        {
+            LastMessage = RelayUrl.Length == 0 ? "No relay is configured in this build yet. Set a relay address in Settings." : "The relay address in Settings isn't a valid http(s) address.";
+            return false;
+        }
+        baseUri = u;
+        return true;
+    }
+
+    private void AttachSync(SyncSession sync, bool connect)
+    {
+        Sync = sync;
+        Actions = new SyncedSessionActions(sync);
+        sync.Changed += Save;
+        sync.Notice += m => LastMessage = m;
+        if (connect) Connect();
+    }
+
+    private void Connect()
+    {
+        wantConnection = true;
+        if (Sync is null || !playerState.IsLoaded || RelayApi.BaseUri(Sync.Info.RelayUrl) is not { } baseUri) return;
+        Sync.Name = LocalName;
+        Sync.World = WorldName;
+        connection = new SyncConnection(Sync, RelayApi.WebSocketUri(baseUri, Sync.Info.Code), () => new WebSocketTransport(), log);
+        connection.Start();
+    }
+
+    private void FinishMultiplayer(string reason)
+    {
+        var sync = Sync!;
+        wantConnection = false;
+        connection?.Dispose();
+        connection = null;
+        sync.Changed -= Save;
+        Sync = null;
+        Actions = null;
+        if (sync.Data.Sync is { } info) info.Token = null; // the reconnect secret has no use in history
+        if (sync.Data.Imported)
+        {
+            sync.Engine.End(LocalKey);
+            Archive(sync.Data);
+        }
+        repository.ClearCurrent();
+        LastMessage = reason;
+    }
+
+    public static string FormatCode(string code) => code.Length == 8 ? $"{code[..4]}-{code[4..]}" : code;
+
+    // ---- Persistence ---------------------------------------------------------------------------------------------
+
+    private void Archive(SessionData data)
+    {
+        try
+        {
+            var path = repository.Archive(data);
+            log.Add(DebugCategory.Persistence, $"Session archived to {Path.GetFileName(path)}");
+        }
+        catch (IOException ex)
+        {
+            pluginLog.Error(ex, "Could not archive session");
+            LastMessage = "Could not save the session to history: " + ex.Message;
+        }
+    }
+
+    private void Save()
+    {
+        if (Engine is null) return;
+        try
+        {
+            repository.SaveCurrent(Engine.Data);
+        }
+        catch (IOException ex)
+        {
+            pluginLog.Error(ex, "Could not save session");
+            log.Add(DebugCategory.Persistence, "Save failed: " + ex.Message);
+        }
+    }
+
+    public void Show(OperationResult r)
+    {
+        LastMessage = r.Ok ? (string.IsNullOrEmpty(r.Message) ? null : r.Message) : r.Message;
+    }
+}
+
+/// <summary>Built-in relay address (deployed 2026-12-06, docs/relay-deploy.md); players can set their own in Settings.</summary>
+internal static class RelayDefaults
+{
+    public const string Url = "https://lootkitty-relay.lootkitty.workers.dev";
+}

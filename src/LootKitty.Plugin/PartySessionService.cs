@@ -1,0 +1,294 @@
+using LootKitty.Core.Diagnostics;
+using LootKitty.Core.Settings;
+using LootKitty.Core.Sync;
+using Dalamud.Plugin.Services;
+
+namespace LootKitty.Plugin;
+
+/// <summary>
+/// Party sessions without codes. In a party, starting a session joins the party's session if it has one and otherwise
+/// creates a multiplayer session; the host registers it with the relay's party directory (party key = hash of the
+/// leader's name and world, roster = hashes of the members); party members without a session look it up and join.
+/// The first time any of this would use the relay, the one-time notice asks first.
+///
+/// Party data: Dalamud <c>IPartyList</c> (Length, PartyLeaderIndex, member Name/World; checked in Dalamud.xml of the
+/// installed build). Same-world parties verified in game (Phase 1 probe); cross-world parties are not verified yet.
+/// </summary>
+internal sealed class PartySessionService : IDisposable
+{
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
+
+    private readonly IFramework framework;
+    private readonly IPartyList party;
+    private readonly IPlayerState playerState;
+    private readonly SessionController sessions;
+    private readonly LootKittySettings settings;
+    private readonly DebugLog log;
+    private readonly HashSet<string> handledCodes = [];
+    private DateTime nextTick;
+    private string partySignature = "";
+    private DateTime partyChangedUtc = DateTime.UtcNow;
+    private DateTime nextLookupUtc;
+    private bool lookupInFlight;
+    private (string Key, string Code, string Signature)? registered;
+    private DateTime nextRegisterUtc;
+    private bool registerInFlight;
+
+    public PartySessionService(IFramework framework, IPartyList party, IPlayerState playerState, SessionController sessions, LootKittySettings settings, DebugLog log)
+    {
+        this.framework = framework;
+        this.party = party;
+        this.playerState = playerState;
+        this.sessions = sessions;
+        this.settings = settings;
+        this.log = log;
+        framework.Update += OnUpdate;
+    }
+
+    /// <summary>The party as last read (null when not in a party of 2+).</summary>
+    public PartyInfo? Party { get; private set; }
+
+    /// <summary>For the debug window.</summary>
+    public string Status { get; private set; } = "";
+
+    /// <summary>Set when the one-time notice should be shown; the notice window runs it on "OK".</summary>
+    public Action? PendingAfterConsent { get; private set; }
+    public Action? PendingIfDeclined { get; private set; }
+    public string PendingText { get; private set; } = "";
+
+    public void Dispose() => framework.Update -= OnUpdate;
+
+    // ---- Starting a session ------------------------------------------------------------------------------------------
+
+    /// <summary>The Dashboard's Start button.</summary>
+    public void StartSession(string name)
+    {
+        if (Party is not { IsParty: true } p || !settings.AutoPartySessions)
+        {
+            sessions.Start(name, simulated: false);
+            return;
+        }
+        if (!settings.MultiplayerConsent)
+        {
+            AskConsent("You're in a party, so this session will be shared with party members who have LootKitty.",
+                () => StartShared(name, p), () => sessions.Start(name, simulated: false));
+            return;
+        }
+        StartShared(name, p);
+    }
+
+    /// <summary>Joins the party's session if there is one, otherwise starts a session and shares it.</summary>
+    private void StartShared(string name, PartyInfo p)
+    {
+        if (!TryBaseUri(out var baseUri) || MyHash(p) is not { } me)
+        {
+            sessions.Start(name, simulated: false);
+            return;
+        }
+        lookupInFlight = true;
+        sessions.LastMessage = "Looking for your party's session…";
+        Task.Run(async () =>
+        {
+            string? code = null;
+            try
+            {
+                code = await RelayApi.LookupPartyAsync(Http, baseUri, p.Key, me, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+            {
+                log.Add(DebugCategory.Sync, "Party lookup failed: " + ex.Message);
+            }
+            await framework.RunOnFrameworkThread(() =>
+            {
+                lookupInFlight = false;
+                if (sessions.Engine is { IsActive: true } || sessions.IsMultiplayer) return;
+                if (code is not null && handledCodes.Add(code))
+                {
+                    sessions.JoinMultiplayer(code);
+                    return;
+                }
+                sessions.Start(name, simulated: false);
+                sessions.CreateMultiplayer(name);
+            }).ConfigureAwait(false);
+        });
+    }
+
+    // ---- Every second --------------------------------------------------------------------------------------------
+
+    private void OnUpdate(IFramework _)
+    {
+        var now = DateTime.UtcNow;
+        if (now < nextTick) return;
+        nextTick = now + TimeSpan.FromSeconds(1);
+
+        Party = ReadParty();
+        var signature = Party?.Signature ?? "";
+        if (signature != partySignature)
+        {
+            partySignature = signature;
+            partyChangedUtc = now;
+            nextLookupUtc = now;
+            nextRegisterUtc = now;
+            if (Party is not null) log.Add(DebugCategory.PartyLocation, $"Party changed: {Party.Members.Count} members, leader {Party.LeaderName}");
+        }
+        if (!settings.AutoPartySessions || !playerState.IsLoaded)
+        {
+            Status = settings.AutoPartySessions ? "Not logged in" : "Automatic party sessions are off";
+            return;
+        }
+
+        UpdateRegistration(now);
+        LookForPartySession(now);
+    }
+
+    private PartyInfo? ReadParty()
+    {
+        if (party.Length < 2) return null;
+        var members = new List<(string, string)>();
+        for (var i = 0; i < party.Length; i++)
+        {
+            if (party[i] is not { } m) continue;
+            members.Add((m.Name.TextValue, m.World.ValueNullable?.Name.ExtractText() ?? ""));
+        }
+        var leaderIndex = (int)party.PartyLeaderIndex;
+        if (members.Count < 2 || leaderIndex < 0 || leaderIndex >= members.Count) return null;
+        return new PartyInfo(members[leaderIndex].Item1, members[leaderIndex].Item2, members);
+    }
+
+    /// <summary>My roster hash, from my own entry in the party list (the same source the host uses).</summary>
+    private string? MyHash(PartyInfo p)
+    {
+        var mine = p.Members.FirstOrDefault(m => m.Name == playerState.CharacterName);
+        return mine.Name is null ? null : PartyDiscovery.MemberHash(mine.Name, mine.World);
+    }
+
+    private bool TryBaseUri(out Uri baseUri)
+    {
+        baseUri = RelayApi.BaseUri(sessions.RelayUrl)!;
+        return baseUri is not null;
+    }
+
+    /// <summary>Host in a party: keep the session registered for the party, with the current roster.</summary>
+    private void UpdateRegistration(DateTime now)
+    {
+        if (registerInFlight) return;
+        var sync = sessions.Sync;
+        var hosting = sync is { IsHost: true, Status: SyncStatus.Online } && sync.Data.Imported && settings.MultiplayerConsent;
+
+        // Stop advertising: session over, no longer host, left the party, or the leader changed (new key).
+        if (registered is { } old && (!hosting || Party is null || Party.Key != old.Key || sync!.Info.Code != old.Code))
+        {
+            registered = null;
+            if (TryBaseUri(out var b) && (sync?.Info.Token ?? lastToken) is { } t)
+                Fire(() => RelayApi.UnregisterPartyAsync(Http, b, old.Key, old.Code, t, CancellationToken.None), "unregister");
+        }
+        if (!hosting || Party is not { IsParty: true } p || !TryBaseUri(out var baseUri)) return;
+        lastToken = sync!.Info.Token;
+        if (registered?.Signature == p.Signature && now < nextRegisterUtc) return;
+
+        var code = sync.Info.Code;
+        var token = sync.Info.Token!;
+        registerInFlight = true;
+        nextRegisterUtc = now + PartyDiscovery.RegisterRefresh;
+        Task.Run(async () =>
+        {
+            var ok = false;
+            try
+            {
+                ok = await RelayApi.RegisterPartyAsync(Http, baseUri, p.Key, code, token, p.Roster, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                log.Add(DebugCategory.Sync, "Party registration failed: " + ex.Message);
+            }
+            await framework.RunOnFrameworkThread(() =>
+            {
+                registerInFlight = false;
+                if (ok) registered = (p.Key, code, p.Signature);
+                Status = ok ? $"Session shared with the party ({p.Members.Count} members)" : "Couldn't share the session with the party (another session may be registered for it)";
+                if (!ok) nextRegisterUtc = DateTime.UtcNow + TimeSpan.FromMinutes(1);
+            }).ConfigureAwait(false);
+        });
+    }
+
+    private string? lastToken;
+
+    /// <summary>Party member without a session: look for the party's session and join it.</summary>
+    private void LookForPartySession(DateTime now)
+    {
+        if (lookupInFlight || PendingAfterConsent is not null || now < nextLookupUtc) return;
+        if (Party is not { IsParty: true } p || sessions.IsMultiplayer || sessions.Busy || sessions.Engine is { IsActive: true }) return;
+        if (!TryBaseUri(out var baseUri) || MyHash(p) is not { } me) return;
+        nextLookupUtc = now + PartyDiscovery.LookupDelay(now - partyChangedUtc);
+        lookupInFlight = true;
+        Task.Run(async () =>
+        {
+            string? code = null;
+            try
+            {
+                code = await RelayApi.LookupPartyAsync(Http, baseUri, p.Key, me, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+            {
+                log.Add(DebugCategory.Sync, "Party lookup failed: " + ex.Message);
+            }
+            await framework.RunOnFrameworkThread(() =>
+            {
+                lookupInFlight = false;
+                Status = code is null ? "In a party; no party session yet" : $"Party session found ({SessionController.FormatCode(code)})";
+                if (code is null || handledCodes.Contains(code)) return;
+                if (sessions.IsMultiplayer || sessions.Engine is { IsActive: true }) return;
+                if (settings.MultiplayerConsent)
+                {
+                    handledCodes.Add(code);
+                    sessions.JoinMultiplayer(code);
+                    return;
+                }
+                AskConsent($"{p.LeaderName}'s party is running a LootKitty session. Join it?",
+                    () => { handledCodes.Add(code); sessions.JoinMultiplayer(code); },
+                    () => handledCodes.Add(code));
+            }).ConfigureAwait(false);
+        });
+    }
+
+    // ---- One-time notice -----------------------------------------------------------------------------------------
+
+    private void AskConsent(string text, Action accept, Action decline)
+    {
+        PendingText = text;
+        PendingAfterConsent = accept;
+        PendingIfDeclined = decline;
+    }
+
+    /// <summary>Called by the notice window.</summary>
+    public void AnswerConsent(bool accepted, Action saveSettings)
+    {
+        var accept = PendingAfterConsent;
+        var decline = PendingIfDeclined;
+        PendingAfterConsent = null;
+        PendingIfDeclined = null;
+        if (accepted)
+        {
+            settings.MultiplayerConsent = true;
+            saveSettings();
+            sessions.OnConsentChanged();
+            accept?.Invoke();
+        }
+        else
+        {
+            decline?.Invoke();
+        }
+    }
+
+    private void Fire(Func<Task> call, string what) => Task.Run(async () =>
+    {
+        try
+        {
+            await call().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            log.Add(DebugCategory.Sync, $"Party {what} failed: " + ex.Message);
+        }
+    });
+}

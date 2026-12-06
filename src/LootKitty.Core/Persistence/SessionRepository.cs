@@ -1,0 +1,74 @@
+using LootKitty.Core.Queue;
+using LootKitty.Core.Sessions;
+
+namespace LootKitty.Core.Persistence;
+
+public sealed record SessionSummary(
+    Guid SessionId,
+    string Name,
+    DateTimeOffset StartedUtc,
+    TimeSpan Duration,
+    int Players,
+    int MapsCompleted,
+    int PortalsOpened,
+    bool IsSimulated,
+    string FilePath);
+
+/// <summary>
+/// Stores the active session (so it survives a plugin reload or game restart) and finished sessions under
+/// <c>history/</c>, one file each.
+/// </summary>
+public sealed class SessionRepository
+{
+    private readonly string currentPath;
+    private readonly string historyDir;
+
+    public SessionRepository(string configDirectory)
+    {
+        currentPath = Path.Combine(configDirectory, "current-session.json");
+        historyDir = Path.Combine(configDirectory, "history");
+    }
+
+    // Schema 1 is the first version: no migrations yet. Add entries here as SessionData changes.
+    private static readonly IReadOnlyDictionary<int, JsonFileStore.Migration> Migrations = new Dictionary<int, JsonFileStore.Migration>();
+
+    public LoadResult<SessionData?> LoadCurrent()
+    {
+        var r = JsonFileStore.Load<SessionData?>(currentPath, SessionData.CurrentSchema, Migrations, () => null);
+        return r;
+    }
+
+    public void SaveCurrent(SessionData data) => JsonFileStore.Save(currentPath, data);
+
+    public void ClearCurrent()
+    {
+        if (File.Exists(currentPath)) File.Delete(currentPath);
+    }
+
+    /// <summary>Moves a finished session into history and clears the active-session file.</summary>
+    public string Archive(SessionData data)
+    {
+        var path = Path.Combine(historyDir, $"{data.StartedUtc:yyyyMMdd-HHmmss}_{data.SessionId:N}.json");
+        JsonFileStore.Save(path, data);
+        ClearCurrent();
+        return path;
+    }
+
+    public IReadOnlyList<SessionSummary> ListHistory(TimeProvider clock)
+    {
+        if (!Directory.Exists(historyDir)) return [];
+        var list = new List<SessionSummary>();
+        foreach (var file in Directory.EnumerateFiles(historyDir, "*.json"))
+        {
+            var r = JsonFileStore.Load<SessionData?>(file, SessionData.CurrentSchema, Migrations, () => null);
+            if (r.Value is not { } s) continue;
+            list.Add(new SessionSummary(s.SessionId, s.Name, s.StartedUtc, s.Duration(clock.GetUtcNow()), s.Participants.Count,
+                s.Queue.Count(e => e.Status == MapStatus.Completed), s.Queue.Count(e => e.Portal == PortalOutcome.PortalOpened),
+                s.IsSimulated, file));
+        }
+        return list.OrderByDescending(s => s.StartedUtc).ToList();
+    }
+
+    public SessionData? LoadHistory(string filePath) =>
+        JsonFileStore.Load<SessionData?>(filePath, SessionData.CurrentSchema, Migrations, () => null).Value;
+}

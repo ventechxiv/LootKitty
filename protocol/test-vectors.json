@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "about": "Shared by relay/test (TypeScript) and tests/LootKitty.Core.Tests (C#). 'permissions': what the relay accepts. 'apply': what every client derives from an event log.",
+  "codes": {
+    "normalize": [
+      { "input": "k7qx-2mpa", "expect": "K7QX2MPA" },
+      { "input": " K7QX 2MPA ", "expect": "K7QX2MPA" },
+      { "input": "K7QX2MP", "expect": null },
+      { "input": "K7QX2MP0", "expect": null },
+      { "input": "K7QX2MPI", "expect": null }
+    ]
+  },
+  "permissions": {
+    "room": {
+      "host": "m1",
+      "members": { "m1": { "name": "Nyxxie", "world": "Lamia" }, "m2": { "name": "Zoey", "world": "Lamia" }, "m3": { "name": "Lily", "world": "Faerie" } },
+      "mapOwners": { "11111111-1111-1111-1111-111111111111": "Zoey" },
+      "manualPlayers": ["Astraea@Lamia"],
+      "imported": true
+    },
+    "cases": [
+      { "name": "member adds own map", "actor": "m2", "op": "map.add", "args": { "id": "22222222-2222-2222-2222-222222222222", "owner": "Zoey", "rankId": 18, "mapType": "Br'aaxskin", "location": null }, "expect": "ok" },
+      { "name": "member adds someone else's map", "actor": "m2", "op": "map.add", "args": { "id": "22222222-2222-2222-2222-222222222222", "owner": "Lily", "rankId": 18, "mapType": "Br'aaxskin", "location": null }, "expect": "forbidden" },
+      { "name": "host adds a map for a player without LootKitty", "actor": "m1", "op": "map.add", "args": { "id": "22222222-2222-2222-2222-222222222222", "owner": "Astraea", "rankId": 18, "mapType": "Br'aaxskin", "location": null }, "expect": "ok" },
+      { "name": "map id reused", "actor": "m2", "op": "map.add", "args": { "id": "11111111-1111-1111-1111-111111111111", "owner": "Zoey", "rankId": 18, "mapType": "Br'aaxskin", "location": null }, "expect": "invalid" },
+      { "name": "map add without id", "actor": "m2", "op": "map.add", "args": { "owner": "Zoey", "rankId": 18, "mapType": "Br'aaxskin" }, "expect": "invalid" },
+      { "name": "owner changes status", "actor": "m2", "op": "map.status", "args": { "id": "11111111-1111-1111-1111-111111111111", "status": "Completed" }, "expect": "ok" },
+      { "name": "other member changes status", "actor": "m3", "op": "map.status", "args": { "id": "11111111-1111-1111-1111-111111111111", "status": "Completed" }, "expect": "forbidden" },
+      { "name": "host changes status", "actor": "m1", "op": "map.status", "args": { "id": "11111111-1111-1111-1111-111111111111", "status": "Skipped" }, "expect": "ok" },
+      { "name": "unknown map", "actor": "m1", "op": "map.remove", "args": { "id": "99999999-9999-9999-9999-999999999999" }, "expect": "invalid" },
+      { "name": "owner removes map", "actor": "m2", "op": "map.remove", "args": { "id": "11111111-1111-1111-1111-111111111111" }, "expect": "ok" },
+      { "name": "owner sets location", "actor": "m2", "op": "map.location", "args": { "id": "11111111-1111-1111-1111-111111111111", "location": { "territoryId": 1191, "mapId": 0, "zoneName": "Heritage Found", "mapX": 24.3, "mapY": 18.7, "spotIndex": 3, "confidence": "Confirmed" } }, "expect": "ok" },
+      { "name": "member reorders queue", "actor": "m2", "op": "map.move", "args": { "id": "11111111-1111-1111-1111-111111111111", "toIndex": 0 }, "expect": "forbidden" },
+      { "name": "host reorders queue", "actor": "m1", "op": "map.move", "args": { "id": "11111111-1111-1111-1111-111111111111", "toIndex": 0 }, "expect": "ok" },
+      { "name": "member advances queue", "actor": "m3", "op": "queue.advance", "args": { "hostOverride": false }, "expect": "forbidden" },
+      { "name": "host advances queue", "actor": "m1", "op": "queue.advance", "args": { "hostOverride": false }, "expect": "ok" },
+      { "name": "host sets mode", "actor": "m1", "op": "queue.mode", "args": { "mode": "RoundRobin" }, "expect": "ok" },
+      { "name": "member sets state", "actor": "m2", "op": "state.set", "args": { "to": "Traveling", "force": false }, "expect": "forbidden" },
+      { "name": "host adds a player without LootKitty", "actor": "m1", "op": "participant.add", "args": { "name": "Moogle", "world": "Lamia" }, "expect": "ok" },
+      { "name": "member adds player", "actor": "m2", "op": "participant.add", "args": { "name": "Moogle", "world": "Lamia" }, "expect": "forbidden" },
+      { "name": "host removes a member as if manual", "actor": "m1", "op": "participant.remove", "args": { "key": "Zoey@Lamia" }, "expect": "invalid" },
+      { "name": "host removes manual player", "actor": "m1", "op": "participant.remove", "args": { "key": "Astraea@Lamia" }, "expect": "ok" },
+      { "name": "member leaves", "actor": "m3", "op": "member.leave", "args": { "memberId": "m3" }, "expect": "ok" },
+      { "name": "member removes another member", "actor": "m3", "op": "member.leave", "args": { "memberId": "m2" }, "expect": "forbidden" },
+      { "name": "host transfers to member", "actor": "m1", "op": "host.transfer", "args": { "memberId": "m2" }, "expect": "ok" },
+      { "name": "host transfers to stranger", "actor": "m1", "op": "host.transfer", "args": { "memberId": "m9" }, "expect": "invalid" },
+      { "name": "member imports", "actor": "m2", "op": "session.import", "args": { "snapshot": {} }, "expect": "forbidden" },
+      { "name": "host imports twice", "actor": "m1", "op": "session.import", "args": { "snapshot": {} }, "expect": "invalid" },
+      { "name": "member ends session", "actor": "m2", "op": "session.end", "args": {}, "expect": "forbidden" },
+      { "name": "host ends session", "actor": "m1", "op": "session.end", "args": {}, "expect": "ok" },
+      { "name": "client sends relay-only op", "actor": "m1", "op": "member.join", "args": { "memberId": "m4", "name": "X", "world": "Y" }, "expect": "forbidden" },
+      { "name": "unknown op", "actor": "m1", "op": "door.vote", "args": {}, "expect": "invalid" }
+    ]
+  },
+  "apply": [
+    {
+      "name": "join, import, add, advance",
+      "me": "m2",
+      "events": [
+        { "seq": 1, "actor": "relay", "op": "member.join", "args": { "memberId": "m1", "name": "Nyxxie", "world": "Lamia" }, "utc": "2026-12-06T20:00:00.000Z" },
+        { "seq": 2, "actor": "relay", "op": "host.change", "args": { "memberId": "m1" }, "utc": "2026-12-06T20:00:00.000Z" },
+        { "seq": 3, "actor": "m1", "op": "session.import", "args": { "snapshot": { "sessionId": "5e551011-0000-4000-8000-000000000001", "name": "Map night", "startedUtc": "2026-12-06T19:30:00Z", "state": "Preparing", "mode": "ManualOrder", "currentEntryId": null, "destinationRevision": 0, "participants": [ { "name": "Nyxxie", "world": "Lamia" }, { "name": "Astraea", "world": "Lamia" } ], "queue": [] } }, "utc": "2026-12-06T20:00:01.000Z" },
+        { "seq": 4, "actor": "relay", "op": "member.join", "args": { "memberId": "m2", "name": "Zoey", "world": "Lamia" }, "utc": "2026-12-06T20:01:00.000Z" },
+        { "seq": 5, "actor": "m2", "op": "map.add", "args": { "id": "11111111-1111-1111-1111-111111111111", "owner": "Zoey", "rankId": 18, "mapType": "Br'aaxskin", "location": { "territoryId": 1191, "mapId": 0, "zoneName": "Heritage Found", "mapX": 24.3, "mapY": 18.7, "spotIndex": 3, "confidence": "Confirmed" } }, "utc": "2026-12-06T20:02:00.000Z" },
+        { "seq": 6, "actor": "m1", "op": "map.add", "args": { "id": "22222222-2222-2222-2222-222222222222", "owner": "Astraea", "rankId": 18, "mapType": "Br'aaxskin", "location": null }, "utc": "2026-12-06T20:03:00.000Z" },
+        { "seq": 7, "actor": "m1", "op": "queue.advance", "args": { "hostOverride": false }, "utc": "2026-12-06T20:04:00.000Z" },
+        { "seq": 8, "actor": "m2", "op": "map.add", "args": { "id": "11111111-1111-1111-1111-111111111111", "owner": "Zoey", "rankId": 18, "mapType": "dup", "location": null }, "utc": "2026-12-06T20:05:00.000Z" }
+      ],
+      "expect": {
+        "host": "m1",
+        "imported": true,
+        "state": "Traveling",
+        "currentEntryId": "11111111-1111-1111-1111-111111111111",
+        "destinationRevision": 2,
+        "participants": ["Nyxxie@Lamia#m1", "Astraea@Lamia", "Zoey@Lamia#m2"],
+        "localPlayer": "Zoey@Lamia",
+        "queue": ["11111111-1111-1111-1111-111111111111:Zoey:Traveling", "22222222-2222-2222-2222-222222222222:Astraea:UpNext"],
+        "failed": [8]
+      }
+    },
+    {
+      "name": "manual player becomes member; host leaves and migrates",
+      "me": "m1",
+      "events": [
+        { "seq": 1, "actor": "relay", "op": "member.join", "args": { "memberId": "m1", "name": "Nyxxie", "world": "Lamia" }, "utc": "2026-12-06T20:00:00.000Z" },
+        { "seq": 2, "actor": "relay", "op": "host.change", "args": { "memberId": "m1" }, "utc": "2026-12-06T20:00:00.000Z" },
+        { "seq": 3, "actor": "m1", "op": "session.import", "args": { "snapshot": { "sessionId": "5e551011-0000-4000-8000-000000000002", "name": "Map night", "startedUtc": "2026-12-06T19:30:00Z", "state": "Preparing", "mode": "RoundRobin", "currentEntryId": null, "destinationRevision": 3, "participants": [ { "name": "Nyxxie", "world": "Lamia" }, { "name": "Lily", "world": "Faerie" } ], "queue": [] } }, "utc": "2026-12-06T20:00:01.000Z" },
+        { "seq": 4, "actor": "relay", "op": "member.join", "args": { "memberId": "m2", "name": "Lily", "world": "Faerie" }, "utc": "2026-12-06T20:01:00.000Z" },
+        { "seq": 5, "actor": "m1", "op": "participant.remove", "args": { "key": "Lily@Faerie" }, "utc": "2026-12-06T20:02:00.000Z" },
+        { "seq": 6, "actor": "m1", "op": "member.leave", "args": { "memberId": "m1" }, "utc": "2026-12-06T20:03:00.000Z" },
+        { "seq": 7, "actor": "relay", "op": "host.change", "args": { "memberId": "m2" }, "utc": "2026-12-06T20:03:00.000Z" }
+      ],
+      "expect": {
+        "host": "m2",
+        "imported": true,
+        "state": "Preparing",
+        "currentEntryId": null,
+        "destinationRevision": 4,
+        "participants": ["Lily@Faerie#m2"],
+        "localPlayer": null,
+        "queue": [],
+        "failed": [5]
+      }
+    }
+  ]
+}

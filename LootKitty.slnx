@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/LootKitty.Core/LootKitty.Core.csproj" />
+    <Project Path="src/LootKitty.Plugin/LootKitty.Plugin.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/LootKitty.Core.Tests/LootKitty.Core.Tests.csproj" />
+  </Folder>
+</Solution>

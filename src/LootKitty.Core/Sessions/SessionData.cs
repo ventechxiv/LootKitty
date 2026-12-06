@@ -1,0 +1,72 @@
+using LootKitty.Core.Queue;
+
+namespace LootKitty.Core.Sessions;
+
+public sealed class Participant
+{
+    public string Name { get; set; } = "";
+    public string World { get; set; } = "";
+    public bool IsLocalPlayer { get; set; }
+    /// <summary>False for party members without LootKitty: they take part manually and are never shown as "disconnected".</summary>
+    public bool HasPlugin { get; set; }
+    /// <summary>Relay member id when this player is in a multiplayer session with LootKitty; null for players added by hand.</summary>
+    public string? MemberId { get; set; }
+    public DateTimeOffset JoinedUtc { get; set; }
+
+    public string Key => $"{Name}@{World}";
+}
+
+public sealed record StateTransition(
+    SessionState From,
+    SessionState To,
+    string Reason,
+    string Actor,
+    DateTimeOffset Utc,
+    bool IsOverride);
+
+/// <summary>
+/// The persisted session. Plain data so it serialises as-is; all changes go through <see cref="SessionEngine"/>.
+/// </summary>
+public sealed class SessionData
+{
+    public const int CurrentSchema = 1;
+
+    public int SchemaVersion { get; set; } = CurrentSchema;
+    public Guid SessionId { get; set; } = Guid.NewGuid();
+    public string Name { get; set; } = "Map night";
+    /// <summary>Simulated/demo sessions are labelled everywhere and never feed lifetime statistics.</summary>
+    public bool IsSimulated { get; set; }
+    public DateTimeOffset StartedUtc { get; set; }
+    public DateTimeOffset? EndedUtc { get; set; }
+    public SessionState State { get; set; } = SessionState.Idle;
+    public List<Participant> Participants { get; set; } = [];
+    public List<QueueEntry> Queue { get; set; } = [];
+    /// <summary>Queue entry the party is currently doing or travelling to.</summary>
+    public Guid? CurrentEntryId { get; set; }
+    public QueueMode Mode { get; set; } = QueueMode.ManualOrder;
+    /// <summary>Bumped on every destination change. A teleport button drawn for an older revision must not act.</summary>
+    public int DestinationRevision { get; set; }
+    public List<StateTransition> Transitions { get; set; } = [];
+    public List<SessionEvent> Events { get; set; } = [];
+    public long LastLocalSequence { get; set; }
+    /// <summary>Member id of the session host in a multiplayer session (from <c>host.change</c> events); null in local mode.</summary>
+    public string? HostMemberId { get; set; }
+    /// <summary>Connection details of a multiplayer session; null in local mode.</summary>
+    public SyncInfo? Sync { get; set; }
+    /// <summary>True once the host shared the session (<c>session.import</c>); before that a joined session is empty.</summary>
+    public bool Imported { get; set; }
+
+    public TimeSpan Duration(DateTimeOffset now) => (EndedUtc ?? now) - StartedUtc;
+}
+
+/// <summary>This client's connection to a multiplayer session. Saved with the session so a reload reconnects as the same member.</summary>
+public sealed class SyncInfo
+{
+    public string RelayUrl { get; set; } = "";
+    public string Code { get; set; } = "";
+    public string? MemberId { get; set; }
+    /// <summary>Reconnect secret from the relay's <c>welcome</c>. Only meaningful for this session.</summary>
+    public string? Token { get; set; }
+    /// <summary>Last relay event applied to this copy of the session.</summary>
+    public long LastSeq { get; set; }
+}
