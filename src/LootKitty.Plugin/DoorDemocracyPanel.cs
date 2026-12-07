@@ -37,6 +37,61 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
         DrawLuck(engine);
     }
 
+    // ---- Dashboard -------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// The open vote on the Dashboard: a large heading and large vote buttons, so nobody has to switch tabs mid-dungeon.
+    /// After it closes, the result stays for a minute. Recording what happened stays on the Door Democracy tab.
+    /// </summary>
+    public void DrawDashboard(SessionEngine engine, ISessionActions actions)
+    {
+        if (engine.ActiveDecision is not { } d) return;
+        var now = DateTimeOffset.UtcNow;
+        var t = Voting.Tally(d, now);
+        if (t.Closed && now - (d.ClosedUtc ?? d.ClosesUtc) > TimeSpan.FromMinutes(1)) return;
+        var me = engine.Data.Participants.FirstOrDefault(p => p.IsLocalPlayer)?.Key;
+
+        ImGui.SetWindowFontScale(3f);
+        if (!t.Closed)
+            ImGui.TextColored(Theme.Gold, $"Door vote! Chamber {d.Floor} · {Math.Ceiling(t.Remaining.TotalSeconds):0} s");
+        else if (t.Winner is { } w)
+            ImGui.TextColored(Theme.Gold, settings.PlayfulMessages ? $"The kitties have spoken: {d.Choices[w]}!" : $"Result: {d.Choices[w]}");
+        else
+            ImGui.TextColored(Theme.Dim, "No winner");
+        ImGui.SetWindowFontScale(1f);
+        if (Voting.HasDecider(d.Mode) && d.DeciderKey is { } k)
+            ImGui.TextColored(Theme.Dim, $"{(d.Mode == VotingMode.RotatingCaptain ? "Door captain" : "Decides")}: {Voting.NameOf(k)}");
+        if (!t.Closed)
+        {
+            var total = (float)Math.Max(1, (d.ClosesUtc - d.OpenedUtc).TotalSeconds);
+            ImGui.ProgressBar((float)t.Remaining.TotalSeconds / total, new Vector2(-1, 10), "");
+        }
+
+        d.Votes.TryGetValue(me ?? "", out var mine);
+        var voted = me is not null && d.Votes.ContainsKey(me);
+        var spacing = ImGui.GetStyle().ItemSpacing.X;
+        var width = (ImGui.GetContentRegionAvail().X - spacing * (d.Choices.Count - 1)) / d.Choices.Count;
+        ImGui.SetWindowFontScale(2f);
+        for (var i = 0; i < d.Choices.Count; i++)
+        {
+            if (i > 0) ImGui.SameLine();
+            var isMine = voted && mine == i;
+            var isWinner = t.Closed && t.Winner == i;
+            if (isWinner || isMine) ImGui.PushStyleColor(ImGuiCol.Button, isWinner ? Theme.GoldDim : Theme.PanelHover);
+            if (t.Closed) ImGui.BeginDisabled();
+            var count = d.Mode == VotingMode.Anonymous && !t.Closed ? "" : $" ({t.Counts[i]})";
+            if (ImGui.Button($"{d.Choices[i]}{count}{(isMine ? " · yours" : "")}##dashvote{i}", new Vector2(width, 64)) && me is not null)
+                Show(actions.CastVote(d.Id, i));
+            if (t.Closed) ImGui.EndDisabled();
+            if (isWinner || isMine) ImGui.PopStyleColor();
+        }
+        ImGui.SetWindowFontScale(1f);
+        ImGui.TextColored(Theme.Dim, t.Closed
+            ? "Open the door yourself, toebeans crossed."
+            : $"{t.TotalVotes} voted · {(voted ? "you can change your vote until the timer ends" : "tap a door to vote")}");
+        if (message.Length > 0) ImGui.TextColored(Theme.Pink, message);
+    }
+
     // ---- Voting ----------------------------------------------------------------------------------------------------
 
     private void DrawVote(SessionEngine engine, ISessionActions actions, DoorDecision d, string? me, DateTimeOffset now)
@@ -277,6 +332,7 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
             if (p.IsLocalPlayer && settings.ExcludeMeFromRankings) set.Add(p.Key);
             if (p.MemberId is { } id && sessions.Sync?.Statuses.TryGetValue(id, out var s) == true && !s.Report.Ranked) set.Add(p.Key);
         }
+        set.UnionWith(engine.Data.UnrankedKeys);
         return set;
     }
 

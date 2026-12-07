@@ -41,6 +41,11 @@ internal sealed class MainWindow : Window
     private readonly PartySessionService partySessions;
     private readonly LostKittyService lostKitty;
     private readonly DoorDemocracyPanel doors;
+    private readonly EconomyService economy;
+    private readonly ProfitPanel profit;
+    private readonly LeaderboardsPanel ranks;
+    private Guid? recapShown;
+    private string recapText = "";
     private string lostKittyMessage = "";
     private int? dragIndex;
     private bool typeCoordinates;
@@ -60,7 +65,7 @@ internal sealed class MainWindow : Window
     private string manualWorld = "";
     private IReadOnlyList<SessionSummary>? history;
 
-    public MainWindow(SessionController sessions, TreasureCatalog catalog, SessionRepository repository, LootKittySettings settings, Action saveSettings, IPartyList party, MapDetectionService detection, KittyExpressService expressService, PartySessionService partySessions, LostKittyService lostKitty, DungeonService dungeon)
+    public MainWindow(SessionController sessions, TreasureCatalog catalog, SessionRepository repository, LootKittySettings settings, Action saveSettings, IPartyList party, MapDetectionService detection, KittyExpressService expressService, PartySessionService partySessions, LostKittyService lostKitty, DungeonService dungeon, EconomyService economy)
         : base("LootKitty###LootKittyMain")
     {
         this.sessions = sessions;
@@ -73,6 +78,9 @@ internal sealed class MainWindow : Window
         this.partySessions = partySessions;
         this.lostKitty = lostKitty;
         doors = new DoorDemocracyPanel(sessions, dungeon, settings, saveSettings);
+        this.economy = economy;
+        profit = new ProfitPanel(sessions, economy, settings, saveSettings);
+        ranks = new LeaderboardsPanel(sessions, repository, economy, settings);
         express = new KittyExpressPanel(sessions, expressService, lostKitty, () => Open(MainTab.Party));
         SizeConstraints = new WindowSizeConstraints { MinimumSize = new Vector2(520, 420), MaximumSize = new Vector2(1600, 1400) };
         Size = new Vector2(640, 620);
@@ -106,8 +114,8 @@ internal sealed class MainWindow : Window
         Tab(MainTab.KittyExpress, "Kitty Express", () => express.Draw(compact: false));
         Tab(MainTab.Party, "Party / Lost Kitty", DrawParty);
         Tab(MainTab.DoorDemocracy, "Door Democracy", doors.Draw);
-        Tab(MainTab.Profit, "Profit Tracker", () => Theme.NotBuilt("Phase 6", "Loot received, Universalis prices, map and teleport costs, profit per map and per hour."));
-        Tab(MainTab.Leaderboards, "Leaderboards", () => Theme.NotBuilt("Phase 6", "Session and all-time boards with sample sizes. Private to your group; no public board."));
+        Tab(MainTab.Profit, "Profit Tracker", profit.Draw);
+        Tab(MainTab.Leaderboards, "Leaderboards", ranks.Draw);
         Tab(MainTab.History, "Session History", DrawHistory);
         Tab(MainTab.Settings, "Settings", DrawSettings);
         ImGui.EndTabBar();
@@ -186,10 +194,12 @@ internal sealed class MainWindow : Window
         ImGui.NextColumn();
         Stat("Duration", FormatDuration(d.Duration(now)));
         Stat("Players", $"{d.Participants.Count}/8");
-        Stat("Destination revision", $"{d.DestinationRevision}");
+        var report = Core.Economy.ProfitCalculator.Build(d, engine.AllLoot, engine.AllExpenses, economy.Price, now);
+        Stat("Estimated profit", report.Total.EstimatedNet == 0 && report.Total.Items == 0 && report.Total.DirectGil == 0 ? "–" : Core.Economy.ProfitCalculator.Gil(report.Total.EstimatedNet));
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip($"Gil and recorded sales, plus the estimated value of unsold loot ({economy.PriceNote}), minus costs. Details: Profit Tracker.");
         ImGui.Columns(1);
-        var awards = LuckStats.Awards(LuckStats.Lines(d), DoorDemocracyPanel.ExcludedKeys(sessions, settings), settings.TeasingTitles);
-        foreach (var a in awards.Take(2))
+        var awards = Core.Economy.Recap.AllAwards(d, report, DoorDemocracyPanel.ExcludedKeys(sessions, settings), settings.TeasingTitles, settings.LostKittyEnabled && settings.TrackLostKittyStats);
+        foreach (var a in awards.Take(4))
         {
             ImGui.TextColored(Theme.Pink, a.Title + ":");
             ImGui.SameLine();
@@ -197,11 +207,10 @@ internal sealed class MainWindow : Window
             ImGui.SameLine();
         }
         if (awards.Count > 0) ImGui.NewLine();
-        if (engine.ActiveDecision is { } vote && !vote.IsClosed(DateTimeOffset.UtcNow))
+        if (engine.ActiveDecision is not null && sessions.Actions is { } voteActions)
         {
-            ImGui.TextColored(Theme.Gold, $"Door vote open: chamber {vote.Floor}.");
-            ImGui.SameLine();
-            if (ImGui.SmallButton("Vote")) Open(MainTab.DoorDemocracy);
+            ImGui.Separator();
+            doors.DrawDashboard(engine, voteActions);
         }
         ImGui.Separator();
 
@@ -233,6 +242,7 @@ internal sealed class MainWindow : Window
             {
                 sessions.End();
                 history = null;
+                ranks.Invalidate();
                 ImGui.CloseCurrentPopup();
             }
             ImGui.SameLine();
@@ -258,7 +268,6 @@ internal sealed class MainWindow : Window
             ImGui.SameLine();
             if (ImGui.SmallButton("Help me get there")) Open(MainTab.Party);
         }
-        Theme.NotBuilt("Phase 6", "Estimated profit, loot tracking.");
     }
 
     // ---- Multiplayer ---------------------------------------------------------------------------------------------
@@ -747,8 +756,8 @@ internal sealed class MainWindow : Window
             Theme.Hint("No finished sessions yet.");
             return;
         }
-        if (!ImGui.BeginTable("##history", 6, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp)) return;
-        foreach (var h in new[] { "Date", "Name", "Duration", "Players", "Maps", "Portals" }) ImGui.TableSetupColumn(h);
+        if (!ImGui.BeginTable("##history", 7, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp)) return;
+        foreach (var h in new[] { "Date", "Name", "Duration", "Players", "Maps", "Portals", "" }) ImGui.TableSetupColumn(h);
         ImGui.TableHeadersRow();
         foreach (var s in history)
         {
@@ -765,9 +774,34 @@ internal sealed class MainWindow : Window
             ImGui.TextUnformatted($"{s.MapsCompleted}");
             ImGui.TableNextColumn();
             ImGui.TextUnformatted($"{s.PortalsOpened}");
+            ImGui.TableNextColumn();
+            if (ImGui.SmallButton((recapShown == s.SessionId ? "Hide" : "Recap") + "##recap" + s.SessionId))
+            {
+                recapShown = recapShown == s.SessionId ? null : s.SessionId;
+                recapText = recapShown is null || repository.LoadHistory(s.FilePath) is not { } data ? "" : RecapOf(data);
+            }
         }
         ImGui.EndTable();
-        Theme.NotBuilt("Phase 6", "Full recap with awards, profit and a Discord-ready copy button.");
+        if (recapShown is not null && recapText.Length > 0)
+        {
+            ImGui.Separator();
+            if (ImGui.Button("Copy recap for Discord")) ImGui.SetClipboardText(recapText);
+            ImGui.SameLine();
+            ImGui.TextColored(Theme.Dim, "Values use today's prices.");
+            ImGui.TextUnformatted(recapText);
+        }
+    }
+
+    private string RecapOf(SessionData data)
+    {
+        var ids = data.Loot.Concat(data.PrivateLoot).Where(r => r.Trade == Core.Economy.ItemTrade.Marketable && r.SoldFor is null).Select(r => r.ItemId);
+        economy.Want(ids);
+        var report = Core.Economy.ProfitCalculator.Build(data, data.Loot.Concat(data.PrivateLoot), data.Expenses.Concat(data.PrivateExpenses), economy.Price, DateTimeOffset.UtcNow);
+        var excluded = data.UnrankedKeys.ToHashSet();
+        if (settings.ExcludeMeFromRankings) excluded.UnionWith(data.Participants.Where(p => p.IsLocalPlayer).Select(p => p.Key));
+        return Core.Economy.Recap.Build(data, report, excluded,
+            new Core.Economy.RecapOptions(settings.TeasingTitles, settings.RecapJokes && settings.PlayfulMessages, settings.LostKittyEnabled && settings.TrackLostKittyStats, economy.PriceNote),
+            DateTimeOffset.Now);
     }
 
     // ---- Settings ------------------------------------------------------------------------------------------------
@@ -806,6 +840,19 @@ internal sealed class MainWindow : Window
         changed |= Check("Playful messages", () => settings.PlayfulMessages, v => settings.PlayfulMessages = v, "Off = plain, neutral notifications.");
         changed |= Check("Teasing titles (Unlucky Kitty, Door Disaster…)", () => settings.TeasingTitles, v => settings.TeasingTitles = v, null);
         changed |= Check("Lost Kitty", () => settings.LostKittyEnabled, v => settings.LostKittyEnabled = v, null);
+        changed |= Check("Jokes in the recap", () => settings.RecapJokes, v => settings.RecapJokes = v,
+            "Each one is based on something that happened (wrong turns, stubborn doors, final chambers).");
+
+        ImGui.Separator();
+        Theme.Heading("Loot and profit");
+        changed |= Check("Record my loot at treasure maps", () => settings.TrackLoot, v => settings.TrackLoot = v,
+            "Items and gil that arrive in your own inventory at a treasure map or in its dungeon. Purchases and vendor sales are ignored.");
+        changed |= Check("Share my loot with the party", () => settings.ShareLoot, v => settings.ShareLoot = v,
+            "Multiplayer only: sends your loot, gil and costs to the session for party-wide profit. Off: they stay on this PC.");
+        changed |= Check("Record what Kitty Express teleports cost", () => settings.TrackTeleportCosts, v => settings.TrackTeleportCosts = v,
+            "The gil that actually left your inventory right after the teleport (tickets and discounts included), not the listed price.");
+        changed |= Check("Get market prices from Universalis", () => settings.UseUniversalis, v => settings.UseUniversalis = v,
+            "Asks universalis.app for prices of your loot. Sends item ids and your world or data center name; never your character name.");
 
         ImGui.Separator();
         Theme.Heading("Door Democracy");

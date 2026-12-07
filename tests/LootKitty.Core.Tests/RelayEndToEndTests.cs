@@ -156,6 +156,22 @@ public class RelayEndToEndTests
         await WaitUntil(clients, () => clients.All(c => c.Session.Data.Decisions[0].Result == Dungeon.DecisionResult.Success), "door recorded everywhere");
         Assert.All(clients, c => Assert.Equal(1, Dungeon.Voting.Tally(c.Session.Data.Decisions[0], DateTimeOffset.UtcNow).Winner));
 
+        // Loot and costs: everyone shares their gil; Zoey corrects hers; the host records a teleport fee.
+        foreach (var c in clients)
+            Assert.True(c.Actions.RecordLoot(new Economy.LootRecord
+            {
+                Id = Guid.NewGuid(), PlayerKey = $"{c.Name}@Lamia", MapId = null, ItemId = Economy.LootRecord.GilItemId, ItemName = "Gil",
+                Quantity = 1000, Trade = Economy.ItemTrade.Gil, Source = Economy.EconomySource.Detected, Utc = DateTimeOffset.UtcNow,
+            }, share: true).Ok);
+        await WaitUntil(clients, () => clients.All(c => c.Session.Data.Loot.Count == 8), "loot everywhere");
+        var zoeysGil = zoey.Session.Data.Loot.Single(r => r.PlayerKey == "Zoey@Lamia");
+        Assert.True(zoey.Actions.CorrectLoot(zoeysGil.Id, 2500, null, false, null).Ok);
+        Assert.True(host.Actions.RecordExpense(new Economy.ExpenseRecord
+        {
+            Id = Guid.NewGuid(), PlayerKey = "Nyxxie@Lamia", Kind = Economy.ExpenseKind.Teleport, Amount = 812, Source = Economy.EconomySource.Detected,
+        }, share: true).Ok);
+        await WaitUntil(clients, () => clients.All(c => c.Session.Data.Expenses.Count == 1 && c.Session.Data.Loot.Any(r => r.Quantity == 2500)), "corrections everywhere");
+
         Assert.True(host.Actions.End().Ok);
         await WaitUntil(clients, () => clients.All(c => c.Session.Data.State == SessionState.SessionCompleted), "session ended everywhere");
         await RelayApi.UnregisterPartyAsync(Http, baseUri, partyInfo.Key, created.Code, host.Session.Info.Token!, ct);

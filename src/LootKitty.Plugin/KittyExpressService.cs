@@ -129,6 +129,9 @@ internal sealed class KittyExpressService : IDisposable
         return new(inZone, near, party.Length);
     }
 
+    /// <summary>A Kitty Express teleport was accepted by the game: listed fee and the map it is for (for the teleport cost).</summary>
+    public event Action<long, Guid?>? TeleportStarted;
+
     /// <summary>Teleport for the destination the button was drawn for. Refuses if the destination changed since.</summary>
     public string Teleport(int drawnForRevision, AetheryteInfo target)
     {
@@ -143,6 +146,7 @@ internal sealed class KittyExpressService : IDisposable
 
         if (!GameActions.Teleport(target.AetheryteId)) return "The game didn't accept the teleport.";
         pendingTeleport = (drawnForRevision, loc.TerritoryId);
+        TeleportStarted?.Invoke(unlocked.TryGetValue(target.AetheryteId, out var fee) ? fee.ListedGilCost : 0, Destination?.Id);
         log.Add(DebugCategory.Destination, $"Teleport requested to {target.Name} for revision {drawnForRevision}");
         return "";
     }

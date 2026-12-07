@@ -3,10 +3,10 @@
     "Author": "ventechxiv",
     "Name": "LootKitty",
     "InternalName": "LootKitty",
-    "AssemblyVersion": "0.3.0.0",
-    "TestingAssemblyVersion": "0.3.0.0",
+    "AssemblyVersion": "0.4.0.0",
+    "TestingAssemblyVersion": "0.4.0.0",
     "Punchline": "Find treasure. Make gil.",
-    "Description": "Treasure map nights with your party. TESTING BUILD.\n\nWorks now: a shared map queue that fills itself (your deciphered map and its exact spot are read when you open it), queue modes, Kitty Express (the nearest unlocked aetheryte and a one-click teleport, then the map flag), party sessions (start a session in a party and party members with LootKitty join automatically), and Lost Kitty: who is at the treasure, who is on the way and who took a wrong turn, with reminders from the host. Door Democracy: vote on treasure dungeon doors with a shared timer and six voting modes (you still open the door yourself), with Lucky and Unlucky Kitty awards.\n\nComing in later versions: loot and profit tracking, leaderboards, end-of-night recap.\n\nMultiplayer uses the LootKitty relay (a Cloudflare server). Nothing is sent until you accept a one-time notice; it can be turned off in Settings.\n\nNever moves, fights, digs, opens doors or rolls loot for you. Teleports only when you click.\n\nCommands:\n/lootkitty or /lk - open the main window\n/lk debug - developer window",
+    "Description": "Treasure map nights with your party. TESTING BUILD.\n\nWorks now: a shared map queue that fills itself (your deciphered map and its exact spot are read when you open it), queue modes, Kitty Express (the nearest unlocked aetheryte and a one-click teleport, then the map flag), party sessions (start a session in a party and party members with LootKitty join automatically), and Lost Kitty: who is at the treasure, who is on the way and who took a wrong turn, with reminders from the host. Door Democracy: vote on treasure dungeon doors with a shared timer and six voting modes (you still open the door yourself), with Lucky and Unlucky Kitty awards. Profit Tracker: the loot and gil you receive at treasure maps are recorded by themselves, plus what Kitty Express teleports actually cost; optional Universalis market prices; profit per player, map and hour. Leaderboards (session, week, month, all time) and a recap to paste into Discord.\n\nComing in a later version: compact overlay and polish.\n\nMultiplayer uses the LootKitty relay (a Cloudflare server). Nothing is sent until you accept a one-time notice; it can be turned off in Settings.\n\nNever moves, fights, digs, opens doors or rolls loot for you. Teleports only when you click.\n\nCommands:\n/lootkitty or /lk - open the main window\n/lk debug - developer window",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/ventechxiv/LootKitty",
     "Tags": [ "treasure maps", "party", "maps", "gil", "multiplayer" ],
@@ -15,9 +15,9 @@
     "LoadPriority": 0,
     "IsTestingExclusive": false,
     "AcceptsFeedback": true,
-    "LastUpdate": 1796603543,
-    "DownloadLinkInstall": "https://github.com/ventechxiv/LootKitty/releases/download/v0.3.0.0/latest.zip",
-    "DownloadLinkUpdate": "https://github.com/ventechxiv/LootKitty/releases/download/v0.3.0.0/latest.zip",
-    "DownloadLinkTesting": "https://github.com/ventechxiv/LootKitty/releases/download/v0.3.0.0/latest.zip"
+    "LastUpdate": 1796607887,
+    "DownloadLinkInstall": "https://github.com/ventechxiv/LootKitty/releases/download/v0.4.0.0/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/ventechxiv/LootKitty/releases/download/v0.4.0.0/latest.zip",
+    "DownloadLinkTesting": "https://github.com/ventechxiv/LootKitty/releases/download/v0.4.0.0/latest.zip"
   }
 ]

@@ -229,6 +229,9 @@ public sealed class SyncSession
                     System.Globalization.DateTimeStyles.AssumeUniversal, out var created) ? created : time.GetUtcNow(),
                 State = SessionState.Idle,
                 Sync = info,
+                // This PC only, so the relay can't send it back: keep it.
+                PrivateLoot = Data.PrivateLoot,
+                PrivateExpenses = Data.PrivateExpenses,
             };
             info.LastSeq = 0;
             Engine = new SessionEngine(fresh, "relay-client", Clock, log);

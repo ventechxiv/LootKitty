@@ -29,9 +29,10 @@ public sealed class Plugin : IDalamudPlugin
     private readonly PartySessionService partySessions;
     private readonly LostKittyService lostKitty;
     private readonly DungeonService dungeon;
+    private readonly EconomyService economy;
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IChatGui chat, IDataManager data, IClientState clientState,
-        IPlayerState playerState, IPartyList party, IAetheryteList aetherytes, IObjectTable objects, ICondition condition, IFramework framework, IPluginLog log)
+        IPlayerState playerState, IPartyList party, IAetheryteList aetherytes, IObjectTable objects, ICondition condition, IFramework framework, IGameInventory inventory, IPluginLog log)
     {
         this.pi = pi;
         this.commands = commands;
@@ -64,7 +65,8 @@ public sealed class Plugin : IDalamudPlugin
         express = new KittyExpressService(sessions, catalog, aetheryteData, zoneFallback, settings, SaveSettings, framework, clientState, condition, aetherytes, party, chat, debugLog);
         lostKitty = new LostKittyService(sessions, express, settings, framework, clientState, objects, condition, party, chat, data, debugLog);
         dungeon = new DungeonService(sessions, settings, framework, clientState, chat, data, debugLog);
-        mainWindow = new MainWindow(sessions, catalog, repository, settings, SaveSettings, party, detection, express, partySessions, lostKitty, dungeon);
+        economy = new EconomyService(sessions, settings, dungeon, express, inventory, framework, clientState, playerState, objects, data, debugLog);
+        mainWindow = new MainWindow(sessions, catalog, repository, settings, SaveSettings, party, detection, express, partySessions, lostKitty, dungeon, economy);
         debugWindow = new DebugWindow(sessions, debugLog, probe, catalog) { IsOpen = settings.ShowDebugWindowOnStart };
         windows.AddWindow(mainWindow);
         windows.AddWindow(debugWindow);
@@ -91,6 +93,7 @@ public sealed class Plugin : IDalamudPlugin
         pi.UiBuilder.OpenConfigUi -= OpenSettings;
         windows.RemoveAllWindows();
         detection.Dispose();
+        economy.Dispose();
         dungeon.Dispose();
         lostKitty.Dispose();
         express.Dispose();
@@ -157,7 +160,8 @@ public sealed class Plugin : IDalamudPlugin
                 mainWindow.Open(MainTab.Leaderboards);
                 break;
             case "recap":
-                mainWindow.Open(MainTab.History);
+                // The running session's recap (with its copy button) is on the Profit Tracker; finished ones are in history.
+                mainWindow.Open(sessions.Engine is { IsActive: true } ? MainTab.Profit : MainTab.History);
                 break;
             case "flag":
                 PlaceFlagCommand();

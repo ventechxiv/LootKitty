@@ -27,6 +27,7 @@ internal sealed class FakeRelay
         Ops.SessionImport, Ops.SessionEnd, Ops.MapAdd, Ops.MapRemove, Ops.MapMove, Ops.MapStatus, Ops.MapLocation, Ops.QueueMode,
         Ops.QueueAdvance, Ops.StateSet, Ops.ParticipantAdd, Ops.ParticipantRemove, Ops.ParticipantMove, Ops.HostTransfer, Ops.MemberLeave, Ops.LostKittyIncident,
         Ops.DecisionOpen, Ops.VoteCast, Ops.DecisionClose, Ops.DecisionCancel, Ops.DecisionOutcome,
+        Ops.LootAdd, Ops.LootUpdate, Ops.ExpenseAdd, Ops.ExpenseUpdate,
     ];
 
     private readonly List<JsonObject> log = [];
@@ -92,6 +93,11 @@ internal sealed class FakeRelay
                 return host ? null : "forbidden";
             case Ops.VoteCast:
                 return args["choice"]?.GetValue<int>() is >= 0 and < 6 ? null : "invalid";
+            case Ops.LootAdd or Ops.ExpenseAdd:
+                // Simplified: the player is the sender unless the host sends it (shapes: relay/test and the vectors).
+                return args["player"]?.GetValue<string>() == member.Key || host ? null : "forbidden";
+            case Ops.LootUpdate or Ops.ExpenseUpdate:
+                return args["id"] is not null ? null : "invalid";
             case Ops.LostKittyIncident:
                 return !host ? "forbidden"
                     : args["kind"]?.GetValue<string>() is "WrongZone" or "WrongInstance" or "Reunion" && args["revision"]?.GetValue<int>() >= 0 ? null : "invalid";

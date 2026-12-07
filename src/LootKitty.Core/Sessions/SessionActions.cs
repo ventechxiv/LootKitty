@@ -35,6 +35,12 @@ public interface ISessionActions
     OperationResult CloseDecision(Guid id);
     OperationResult CancelDecision(Guid id);
     OperationResult RecordOutcome(Guid id, int? actualChoice, Dungeon.DecisionResult result, string? selectorKey, bool finalChamber);
+
+    // Loot and costs (the player, or the host for anyone). share=false in a multiplayer session: kept on this PC only.
+    OperationResult RecordLoot(Economy.LootRecord record, bool share);
+    OperationResult CorrectLoot(Guid id, long quantity, long? soldFor, bool removed, Guid? mapId);
+    OperationResult RecordExpense(Economy.ExpenseRecord record, bool share);
+    OperationResult CorrectExpense(Guid id, long amount, string note, bool removed);
 }
 
 public sealed class LocalSessionActions(SessionEngine engine, Func<string> actor) : ISessionActions
@@ -79,4 +85,10 @@ public sealed class LocalSessionActions(SessionEngine engine, Func<string> actor
     public OperationResult CancelDecision(Guid id) => engine.CancelDecision(id, actor());
     public OperationResult RecordOutcome(Guid id, int? actualChoice, Dungeon.DecisionResult result, string? selectorKey, bool finalChamber) =>
         engine.RecordOutcome(id, actualChoice, result, selectorKey, finalChamber, actor());
+
+    public OperationResult RecordLoot(Economy.LootRecord record, bool share) => engine.AddLoot(record, actor());
+    public OperationResult CorrectLoot(Guid id, long quantity, long? soldFor, bool removed, Guid? mapId) =>
+        engine.CorrectLoot(id, quantity, soldFor, removed, mapId, actor());
+    public OperationResult RecordExpense(Economy.ExpenseRecord record, bool share) => engine.AddExpense(record, actor());
+    public OperationResult CorrectExpense(Guid id, long amount, string note, bool removed) => engine.CorrectExpense(id, amount, note, removed, actor());
 }

@@ -25,6 +25,10 @@ public enum SessionEventKind
     DecisionClosed,
     DecisionCancelled,
     DecisionOutcome,
+    LootRecorded,
+    LootCorrected,
+    ExpenseRecorded,
+    ExpenseCorrected,
 }
 
 /// <summary>

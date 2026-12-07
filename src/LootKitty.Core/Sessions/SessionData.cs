@@ -59,6 +59,18 @@ public sealed class SessionData
     public List<LostKittyRecord> LostKittyIncidents { get; set; } = [];
     /// <summary>Door Democracy: every decision point of the session, with its votes and what actually happened.</summary>
     public List<LootKitty.Core.Dungeon.DoorDecision> Decisions { get; set; } = [];
+    /// <summary>Loot and gil received, shared with the session (local sessions keep everything here).</summary>
+    public List<LootKitty.Core.Economy.LootRecord> Loot { get; set; } = [];
+    /// <summary>Map purchases, teleport fees and other costs, shared with the session.</summary>
+    public List<LootKitty.Core.Economy.ExpenseRecord> Expenses { get; set; } = [];
+    /// <summary>
+    /// This PC only: the player's own loot and costs in a multiplayer session while "Share my loot" is off. Never sent, never
+    /// part of the shared state; published (and moved to <see cref="Loot"/>) if the player turns sharing on.
+    /// </summary>
+    public List<LootKitty.Core.Economy.LootRecord> PrivateLoot { get; set; } = [];
+    public List<LootKitty.Core.Economy.ExpenseRecord> PrivateExpenses { get; set; } = [];
+    /// <summary>This PC's note of players who left themselves out of rankings (from their status), so history boards respect it.</summary>
+    public List<string> UnrankedKeys { get; set; } = [];
 
     public TimeSpan Duration(DateTimeOffset now) => (EndedUtc ?? now) - StartedUtc;
 }

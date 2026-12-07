@@ -221,7 +221,7 @@ internal sealed class DungeonService : IDisposable
             announcedResult = latest.Id;
             var t = Voting.Tally(latest, utc);
             chat.Print("[LootKitty] " + (t.Winner is { } w
-                ? (settings.PlayfulMessages ? $"The kitties have spoken: {latest.Choices[w]}! Open it yourself, paws crossed." : $"Vote result: {latest.Choices[w]} ({t.Reason}). Open the door yourself.")
+                ? (settings.PlayfulMessages ? $"The kitties have spoken: {latest.Choices[w]}! Open it yourself, toebeans crossed." : $"Vote result: {latest.Choices[w]} ({t.Reason}). Open the door yourself.")
                 : $"No winner ({t.Reason})."));
         }
     }

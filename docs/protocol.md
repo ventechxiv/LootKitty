@@ -90,6 +90,10 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
 | `decision.cancel` | host | `{ "id" }` | host only |
 | `decision.outcome` | host | `{ "id", "actualChoice": int or null, "result": "Success|Failure", "selector": "Name@World" or null, "finalChamber" }` | host only; may be sent again to correct it. Luck counts only for `selector` |
 | `lostkitty.incident` | host | `{ "key", "name", "kind": "WrongZone|WrongInstance|Reunion", "revision", "delaySeconds" }` | host only; known kind; revision ≥ 0; delay 0–86400 s. Clients record one per (key, revision, kind) |
+| `loot.add` | player (own) or host | `{ "id", "player": "Name@World", "mapId" or null, "itemId", "name", "quantity", "hq", "trade": "Gil|Marketable|NotMarketable|Untradable", "inDungeon", "soldFor" or null, "source": "Detected|Manual", "removed", "utc" or null }` | GUID id; `player` is the sender unless the host sends it; item 1–10,000,000; name ≤ 64; quantity 1–999,999,999 (gil amount for `Gil`). Clients ignore a known id |
+| `loot.update` | the record's player or host | `{ "id", "quantity", "soldFor" or null, "removed", "mapId" or null }` | shapes only; clients check who may correct it (the relay keeps no loot) |
+| `expense.add` | player (own) or host | `{ "id", "player", "mapId" or null, "kind": "MapPurchase|Teleport|Other", "amount", "note", "source", "removed", "utc" or null }` | amount 0–999,999,999; note ≤ 80 |
+| `expense.update` | the record's player or host | `{ "id", "amount", "note", "removed" }` | as above |
 
 Host migration: if the host is disconnected for 60 s while another member is connected, the relay promotes the
 connected member who joined earliest and emits `host.change`. If the host leaves (`member.leave`), the earliest-joined
@@ -150,9 +154,20 @@ All three are `POST` with a JSON body; `{partyKey}` is 64 lower-case hex charact
 - `/v1/party/{partyKey}/unregister` `{ "code", "token" }`: the host, or anyone once the session ended.
 - A session that ended (`session.end`) accepts no more joins (`not_found`).
 
+## Loot and profit
+
+Each player's LootKitty records only its own player's loot, from that player's inventory changes at a treasure map,
+so nothing is counted twice. Loot is sent only while the player has "Share my loot with the party" on; otherwise it
+stays on that PC (`PrivateLoot`, `PrivateExpenses`, never part of the shared state) and is sent later, one record at a
+time, if the player turns sharing on. Market prices (Universalis) are looked up by each client and never sent; profit
+is worked out on each client.
+
 ## Privacy
 
-Sent: character name and world, session actions (maps, queue, votes), hashes of party members' names (directory), and the travel status above (zone and instance
-if zone sharing is on, a distance bucket if position sharing is on). Never sent: chat, account data, other characters, movement history. Nothing is sent until the player accepts the one-time notice (or ticks "Allow
+Sent: character name and world, session actions (maps, queue, votes), hashes of party members' names (directory), the travel status above (zone and instance
+if zone sharing is on, a distance bucket if position sharing is on), and loot, gil and costs only if "Share my loot" is on. Never sent: chat, account data, other characters, movement history. Nothing is sent until the player accepts the one-time notice (or ticks "Allow
 multiplayer sessions" in Settings). Name and world are not verified by the relay; the session
 code is the access control.
+
+Market prices are a separate, optional service: only with "Get market prices from Universalis" on, LootKitty asks
+universalis.app for the item ids it needs, with the world or data center name. No character name is sent.

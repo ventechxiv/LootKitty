@@ -464,6 +464,103 @@ public sealed class SessionEngine
         return OperationResult.Success();
     }
 
+    // ---- Loot and costs ------------------------------------------------------------------------------------------
+
+    /// <summary>Shared and this-PC-only loot together (profit uses both; only the shared part is the same everywhere).</summary>
+    public IEnumerable<Economy.LootRecord> AllLoot => Data.Loot.Concat(Data.PrivateLoot);
+    public IEnumerable<Economy.ExpenseRecord> AllExpenses => Data.Expenses.Concat(Data.PrivateExpenses);
+
+    /// <summary>A player records their own loot; the host may record it for anyone (e.g. players without LootKitty).</summary>
+    private bool MayRecordFor(string playerKey, string actor) => actor == playerKey || actor == HostKey;
+
+    /// <param name="privateRecord">Kept on this PC only (multiplayer with "Share my loot" off). No permission check: it is the player's own copy.</param>
+    public OperationResult AddLoot(Economy.LootRecord r, string actor, bool privateRecord = false)
+    {
+        if (Data.Loot.Any(x => x.Id == r.Id) || (privateRecord && Data.PrivateLoot.Any(x => x.Id == r.Id))) return OperationResult.Fail("Already recorded");
+        if (r.Quantity is < 1 or > Economy.EconomyLimits.MaxAmount) return OperationResult.Fail("Quantity must be 1 or more");
+        if (r.SoldFor is < 0 or > Economy.EconomyLimits.MaxAmount) return OperationResult.Fail("Invalid sale amount");
+        if (r.ItemName.Length > Economy.EconomyLimits.MaxNameLength) return OperationResult.Fail("Item name too long");
+        if (Data.Participants.All(p => p.Key != r.PlayerKey)) return OperationResult.Fail("That player isn't in the session");
+        if (!privateRecord && !MayRecordFor(r.PlayerKey, actor)) return OperationResult.Fail("Only the player or the host can record their loot");
+        var list = privateRecord ? Data.PrivateLoot : Data.Loot;
+        if (list.Count >= Economy.EconomyLimits.MaxLoot) return OperationResult.Fail("Too many loot records");
+        var copy = new Economy.LootRecord
+        {
+            Id = r.Id, PlayerKey = r.PlayerKey, MapId = r.MapId, ItemId = r.ItemId, ItemName = r.ItemName, Quantity = r.Quantity, Hq = r.Hq,
+            Trade = r.Trade, InDungeon = r.InDungeon, SoldFor = r.SoldFor, Source = r.Source, Removed = r.Removed,
+            Utc = r.Utc == default ? clock.GetUtcNow() : r.Utc,
+        };
+        list.Add(copy);
+        // Published: the private copy is now the shared one.
+        if (!privateRecord) Data.PrivateLoot.RemoveAll(x => x.Id == r.Id);
+        Record(SessionEventKind.LootRecorded, actor, $"{r.Id}: {r.PlayerKey} {r.Quantity} × {r.ItemName}{(r.Hq ? " (HQ)" : "")}{(privateRecord ? " [private]" : "")}");
+        return OperationResult.Success();
+    }
+
+    /// <summary>Corrects a loot record: quantity, a recorded sale, the map it came from, or removes it (and back).</summary>
+    public OperationResult CorrectLoot(Guid id, long quantity, long? soldFor, bool removed, Guid? mapId, string actor)
+    {
+        var shared = Data.Loot.FirstOrDefault(x => x.Id == id);
+        var r = shared ?? Data.PrivateLoot.FirstOrDefault(x => x.Id == id);
+        if (r is null) return OperationResult.Fail("No such loot record");
+        if (shared is not null && !MayRecordFor(r.PlayerKey, actor)) return OperationResult.Fail("Only the player or the host can correct their loot");
+        if (quantity is < 1 or > Economy.EconomyLimits.MaxAmount) return OperationResult.Fail("Quantity must be 1 or more");
+        if (soldFor is < 0 or > Economy.EconomyLimits.MaxAmount) return OperationResult.Fail("Invalid sale amount");
+        if (r.Quantity == quantity && r.SoldFor == soldFor && r.Removed == removed && r.MapId == mapId) return OperationResult.Success();
+        r.Quantity = quantity;
+        r.SoldFor = soldFor;
+        r.Removed = removed;
+        r.MapId = mapId;
+        r.Source = Economy.EconomySource.Manual;
+        Record(SessionEventKind.LootCorrected, actor, $"{id}: {quantity} × {r.ItemName}{(soldFor is { } s ? $", sold for {s:N0}" : "")}{(removed ? ", removed" : "")}");
+        return OperationResult.Success();
+    }
+
+    public OperationResult AddExpense(Economy.ExpenseRecord r, string actor, bool privateRecord = false)
+    {
+        if (Data.Expenses.Any(x => x.Id == r.Id) || (privateRecord && Data.PrivateExpenses.Any(x => x.Id == r.Id))) return OperationResult.Fail("Already recorded");
+        if (r.Amount is < 0 or > Economy.EconomyLimits.MaxAmount) return OperationResult.Fail("Invalid amount");
+        if (r.Note.Length > Economy.EconomyLimits.MaxNoteLength) return OperationResult.Fail("Note too long");
+        if (Data.Participants.All(p => p.Key != r.PlayerKey)) return OperationResult.Fail("That player isn't in the session");
+        if (!privateRecord && !MayRecordFor(r.PlayerKey, actor)) return OperationResult.Fail("Only the player or the host can record their costs");
+        var list = privateRecord ? Data.PrivateExpenses : Data.Expenses;
+        if (list.Count >= Economy.EconomyLimits.MaxExpenses) return OperationResult.Fail("Too many cost records");
+        list.Add(new Economy.ExpenseRecord
+        {
+            Id = r.Id, PlayerKey = r.PlayerKey, MapId = r.MapId, Kind = r.Kind, Amount = r.Amount, Note = r.Note, Source = r.Source,
+            Removed = r.Removed, Utc = r.Utc == default ? clock.GetUtcNow() : r.Utc,
+        });
+        if (!privateRecord) Data.PrivateExpenses.RemoveAll(x => x.Id == r.Id);
+        Record(SessionEventKind.ExpenseRecorded, actor, $"{r.Id}: {r.PlayerKey} {r.Kind} {r.Amount:N0}{(privateRecord ? " [private]" : "")}");
+        return OperationResult.Success();
+    }
+
+    public OperationResult CorrectExpense(Guid id, long amount, string note, bool removed, string actor)
+    {
+        var shared = Data.Expenses.FirstOrDefault(x => x.Id == id);
+        var r = shared ?? Data.PrivateExpenses.FirstOrDefault(x => x.Id == id);
+        if (r is null) return OperationResult.Fail("No such cost record");
+        if (shared is not null && !MayRecordFor(r.PlayerKey, actor)) return OperationResult.Fail("Only the player or the host can correct their costs");
+        if (amount is < 0 or > Economy.EconomyLimits.MaxAmount) return OperationResult.Fail("Invalid amount");
+        if (note.Length > Economy.EconomyLimits.MaxNoteLength) return OperationResult.Fail("Note too long");
+        if (r.Amount == amount && r.Note == note && r.Removed == removed) return OperationResult.Success();
+        r.Amount = amount;
+        r.Note = note;
+        r.Removed = removed;
+        r.Source = Economy.EconomySource.Manual;
+        Record(SessionEventKind.ExpenseCorrected, actor, $"{id}: {r.Kind} {amount:N0}{(removed ? ", removed" : "")}");
+        return OperationResult.Success();
+    }
+
+    /// <summary>This PC's note that a player left themselves out of rankings (or came back). Local only, not an event.</summary>
+    public void SetUnranked(string key, bool unranked)
+    {
+        if (unranked == Data.UnrankedKeys.Contains(key)) return;
+        if (unranked) Data.UnrankedKeys.Add(key);
+        else Data.UnrankedKeys.Remove(key);
+        Changed?.Invoke();
+    }
+
     // ---- Events --------------------------------------------------------------------------------------------------
 
     /// <summary>Applies an event from elsewhere (Phase 3 relay). Returns whether it was new.</summary>

@@ -27,7 +27,13 @@ export const CLIENT_OPS = new Set([
   "session.import", "session.end", "map.add", "map.remove", "map.move", "map.status", "map.location", "queue.mode",
   "queue.advance", "state.set", "participant.add", "participant.remove", "participant.move", "host.transfer", "member.leave", "lostkitty.incident",
   "decision.open", "vote.cast", "decision.close", "decision.cancel", "decision.outcome",
+  "loot.add", "loot.update", "expense.add", "expense.update",
 ]);
+
+export const ITEM_TRADES = ["Gil", "Marketable", "NotMarketable", "Untradable"];
+export const EXPENSE_KINDS = ["MapPurchase", "Teleport", "Other"];
+export const ECONOMY_SOURCES = ["Detected", "Manual"];
+export const MAX_AMOUNT = 999_999_999;
 
 export const VOTING_MODES = ["Majority", "Anonymous", "MapOwnerDecides", "RandomTieBreaker", "HostDecides", "RotatingCaptain"];
 export const DECISION_RESULTS = ["Success", "Failure"];
@@ -40,6 +46,11 @@ export const activeMembers = (room: RoomView) => room.members.filter((m) => !m.l
 export const playerCount = (room: RoomView) => activeMembers(room).length + room.manualPlayers.length;
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const optGuid = (v: unknown) => v === null || v === undefined || (typeof v === "string" && GUID.test(v));
+const optBool = (v: unknown) => v === undefined || typeof v === "boolean";
+const amount = (v: unknown, min: number) => Number.isInteger(v) && (v as number) >= min && (v as number) <= MAX_AMOUNT;
+const optAmount = (v: unknown) => v === null || v === undefined || amount(v, 0);
+const optNote = (v: unknown) => v === undefined || (typeof v === "string" && v.length <= 80);
 
 /** null if the relay accepts the command, else the error code. */
 export function check(room: RoomView, actor: string, op: string, args: Record<string, unknown>): ErrorCode | null {
@@ -112,6 +123,25 @@ export function check(room: RoomView, actor: string, op: string, args: Record<st
         && (args.finalChamber === undefined || typeof args.finalChamber === "boolean");
       return ok ? null : "invalid";
     }
+    // Loot and costs: shapes here; who may correct a record is checked by every client the same way (the relay keeps no loot).
+    case "loot.add":
+    case "expense.add": {
+      const player = str(args.player);
+      if (player === null || player.length === 0 || player.length > 80) return "invalid";
+      const common = GUID.test(str(args.id) ?? "") && optGuid(args.mapId) && ECONOMY_SOURCES.includes(str(args.source) ?? "")
+        && optBool(args.removed) && (args.utc === null || args.utc === undefined || (typeof args.utc === "string" && args.utc.length <= 40));
+      const ok = op === "loot.add"
+        ? common && Number.isInteger(args.itemId) && (args.itemId as number) >= 1 && (args.itemId as number) <= 10_000_000
+          && typeof args.name === "string" && args.name.length <= 64 && amount(args.quantity, 1) && ITEM_TRADES.includes(str(args.trade) ?? "")
+          && optBool(args.hq) && optBool(args.inDungeon) && optAmount(args.soldFor)
+        : common && EXPENSE_KINDS.includes(str(args.kind) ?? "") && amount(args.amount, 0) && optNote(args.note);
+      if (!ok) return "invalid";
+      return player === `${member.name}@${member.world}` || host ? null : "forbidden";
+    }
+    case "loot.update":
+      return GUID.test(str(args.id) ?? "") && amount(args.quantity, 1) && optAmount(args.soldFor) && optBool(args.removed) && optGuid(args.mapId) ? null : "invalid";
+    case "expense.update":
+      return GUID.test(str(args.id) ?? "") && amount(args.amount, 0) && optNote(args.note) && optBool(args.removed) ? null : "invalid";
     case "lostkitty.incident": {
       if (!host) return "forbidden";
       const key = str(args.key), name = str(args.name);

@@ -43,6 +43,22 @@ public sealed class LootKittySettings
     /// <summary>Local chat notice when a door vote opens and when it ends.</summary>
     public bool VoteNotices { get; set; } = true;
 
+    // Loot and profit
+    /// <summary>Record the loot and gil I receive at treasure maps (from my own inventory changes; stays on this PC unless shared).</summary>
+    public bool TrackLoot { get; set; } = true;
+    /// <summary>In a multiplayer session, share my loot, gil and costs with the party (party-wide profit). Off until I opt in.</summary>
+    public bool ShareLoot { get; set; }
+    /// <summary>Ask Universalis (universalis.app) for market prices of my loot. Sends item ids and my world or data center name.</summary>
+    public bool UseUniversalis { get; set; }
+    public LootKitty.Core.Economy.PriceMethod PriceMethod { get; set; } = LootKitty.Core.Economy.PriceMethod.RecentMedian;
+    public LootKitty.Core.Economy.PriceScope PriceScope { get; set; } = LootKitty.Core.Economy.PriceScope.DataCenter;
+    /// <summary>Prices I typed myself, per item id. Always win over market data.</summary>
+    public Dictionary<uint, long> ManualPrices { get; set; } = [];
+    /// <summary>Record the gil a Kitty Express teleport actually cost.</summary>
+    public bool TrackTeleportCosts { get; set; } = true;
+    /// <summary>Funny lines in the recap (each based on something that happened).</summary>
+    public bool RecapJokes { get; set; } = true;
+
     // Kitty Express
     /// <summary>After a Kitty Express teleport, place the treasure flag once the destination zone has loaded.</summary>
     public bool AutoFlagAfterTeleport { get; set; } = true;

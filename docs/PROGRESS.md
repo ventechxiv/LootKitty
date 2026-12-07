@@ -218,12 +218,61 @@ Owner's request: in a party, starting a session should just be multiplayer, with
 ### Known limitations
 - Shifting dungeons (Altars, Oubliettes, Gymnasion) use a roulette, not gates: only the vote and manual outcome apply there.
 - Players without LootKitty can't vote (the host can record their door by hand).
-- Other titles from the spec (Treasure Goblin, Gil Gremlin, Gambler Supreme…) need loot and gil tracking: Phase 6.
+- Other titles from the spec (Treasure Goblin, Gil Gremlin, Gambler Supreme…) need loot and gil tracking: Phase 6. (Treasure Goblin and Gil Gremlin done in Phase 6.)
 
 ## Fixed: cross-world parties (2026-12-06, reported by the owner)
 - Symptom: a friend from another world in the party saw nothing; the host's session stayed 1/8. Cause: in a cross-world party Dalamud's `IPartyList` is empty, so the session was never registered for the party and the friend never looked it up.
 - Fix: `PartySessionService` reads the party from FFXIVClientStructs `InfoProxyCrossRealm` when `IPartyList` is empty (fields checked by reflection on the installed assembly). "Add everyone in my party" uses the same list. Needs an in-game check with the cross-world friend.
 - Still cross-world: Lost Kitty can't read the zone of party members without LootKitty (players with LootKitty report their own).
 
+## Phase 6 — Economy, leaderboards, recap (built 2026-12-07; relay redeploy and in-game check pending)
+
+### Done
+- Verified first:
+  - Dalamud `IGameInventory` (reflection on the installed Dalamud.dll): `InventoryChanged` gives each frame's added/removed/changed items (`BaseItemId`, `Quantity`, `IsHq`, old state); moves, splits and merges are separate events.
+  - Game data (Lumina): `Item` 1 = Gil, `IsUntradable`, `ItemSearchCategory` (0 = not on the market board); `TreasureHuntRank.ItemName` = the timeworn map item; `World.DataCenter`.
+  - Universalis: live responses for several items (`items`, `minPriceNQ/HQ` with 0 for none, `recentHistory` with `pricePerUnit`, `quantity`, `hq`, `timestamp` in s, `lastUploadTime` in ms), up to 100 ids per request, world or data center names. Rate limit from docs.universalis.app: 25 req/s, 8 connections.
+- Core `Economy/`:
+  - Loot and cost records: detected or manual, removable, corrections, recorded sales.
+  - `LootDetector`: only items that arrive in the player's own inventory at a treasure map count: near the spot, inside its dungeon, or in a treasure state, plus 3 minutes for loot rolls. Purchases (items in, gil out) and vendor sales (items out, gil in) are ignored. A teleport's cost is the gil that left within 60 s of a Kitty Express teleport, up to the listed fee (tickets and discounts included).
+  - `PriceBook`: lowest listing, recent median or average, manual prices (always win), world or data center. HQ falls back to NQ (said so). Cached 30 min, failed items retried after 5 min, at most 100 ids per request.
+  - `ProfitCalculator`: direct gil, sales, estimated value, map, teleport and other costs. Realized and estimated are separate. Per player, map, map type and dungeon; per map and per hour (sessions of 10 min or more). Unpriced and not valued items are counted, never treated as zero.
+  - `Leaderboards`: 14 categories, periods (current session, today, week, month, all time), map type and player filters, sample sizes, rates need 3 maps or doors, ties share a rank. Unranked players never appear; simulated sessions only on the current-session board.
+  - `EconomyAwards`: Treasure Goblin, Gil Gremlin.
+  - `Recap`: a Discord text with event-based jokes that can be turned off.
+- Sync:
+  - Ops `loot.add`, `loot.update`, `expense.add`, `expense.update`. A player records their own; the host records for anyone; every client checks who may correct, the same way.
+  - Each player's LootKitty records only its own inventory, so nothing is counted twice.
+  - With "Share my loot" off, records stay on the PC (`PrivateLoot`, `PrivateExpenses`, never shared state, kept through a relay reset). They are published one at a time when sharing is turned on, and also when a local session becomes multiplayer.
+  - Relay shape checks; shared vectors.
+- Plugin:
+  - `EconomyService`: inventory events, treasure context, Kitty Express teleport costs, publishing, and Universalis (one request at a time, at least 3 s apart, User-Agent `LootKitty/version`, only with the setting on).
+  - Profit Tracker tab: options, summary, tables, loot list with edit (quantity, sale, own price) and remove, costs and map prices, add loot by hand with item search, copy recap.
+  - Leaderboards tab.
+  - Session History: recap per session with a copy button.
+  - Dashboard: estimated profit and money awards.
+  - Settings: Loot and profit section, "Jokes in the recap".
+  - `/lk recap` opens the running session's recap.
+- Dashboard door vote (owner's request): the open vote is shown about three times larger, with large vote buttons, and the result stays for a minute.
+- Tests: C# 235 (including the 8-client end-to-end with loot, against the relay locally), relay 104.
+
+### To do by the owner
+- Redeploy the relay (`npx.cmd wrangler deploy` in `relay/`): sharing loot needs it.
+
+### In-game checks
+1. Open a coffer: `/lk debug` → Loot shows an "Inventory:" line, and the Profit Tracker lists the gil and items you received. Please send the Loot lines: whether gil changes come through as inventory events is not verified yet.
+2. Buy something from a vendor near the coffer: it is not recorded ("looks like a purchase").
+3. Teleport with Kitty Express: a Teleport cost appears with the gil you actually paid (debug → Profit).
+4. Turn on Universalis: values appear with their basis; try each pricing method and world/data center.
+5. Two players, one with "Share my loot" off: the other doesn't see that player's loot. Turn it on: the loot appears for both.
+6. End the session: Session History → Recap → Copy; paste into Discord.
+
+### Known limitations
+- Loot counts at a treasure map: within 40 yalms of the spot (once its location is known), inside the dungeon, in a treasure state, or within 3 minutes after. Anything else you receive there (a trade, mail) would count too; remove it with one click.
+- Teleport costs are recorded only for Kitty Express teleports.
+- Leaderboards come from this PC's history. A private group board on the relay is not built (optional in the plan). The dungeon filter is covered by map type, which decides the dungeon.
+- Values of past loot use today's prices.
+- Not built yet: Gambler Supreme, Professional Floor Inspector, Certified Bad Influence, RNG's Favorite Kitty (no recorded data for them yet).
+
 ## Pending
-- Phase 6 — loot, Universalis, profit, leaderboards, recap. Phase 7 — overlay, notifications, polish, packaging.
+- Phase 7 — overlay, notifications, polish, packaging.

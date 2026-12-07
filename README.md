@@ -2,7 +2,7 @@
 
 *Find treasure. Make gil. Blame the kitty.*
 
-A Dalamud plugin for treasure map nights with your party. **Testing build (0.3.0.0)**: expect rough edges, and please
+A Dalamud plugin for treasure map nights with your party. **Testing build (0.4.0.0)**: expect rough edges, and please
 report what you find.
 
 ## Install (testers)
@@ -29,9 +29,18 @@ If you loaded a test zip as a dev plugin before, remove it first (`/xlsettings` 
 - **Door Democracy.** Vote on treasure dungeon doors with a shared timer and six voting modes; you still open the door
   yourself. Doors, portals and who opened what are recorded (from the game's own messages where possible), with Lucky
   and Unlucky Kitty awards. Just for fun: nobody can change the odds.
+- **Profit Tracker.** Items and gil that arrive in your inventory at a treasure map are recorded by themselves
+  (never items you only saw in the loot list; purchases and vendor sales are ignored), plus what Kitty Express teleports
+  actually cost you. Add map prices, sales and corrections by hand. Optional market prices from Universalis (lowest
+  listing, recent median or average, your world or data center, or your own prices). Realized gil and estimates are
+  always shown apart. Profit per player, map, map type and dungeon, per map and per hour. Treasure Goblin and Gil Gremlin.
+- **Leaderboards.** Current session, today, this week, this month or all time, by map type or player: maps, portals,
+  doors, streaks, final chambers, gil, loot value, profit, best drop, Lost Kitty. Rates show their sample size. Only the
+  sessions on your PC; no public board.
+- **Recap.** A map-night summary ready to paste into Discord, from the Profit Tracker or any session in history.
 - Session history, debug window (`/lk debug`).
 
-Not built yet (later versions): loot and profit tracking, leaderboards, recap.
+Not built yet (Phase 7): compact overlay and final polish.
 
 LootKitty never moves, fights, digs, opens doors or rolls loot for you.
 
@@ -41,7 +50,9 @@ Nothing until you accept the one-time notice (Settings can turn it off again). T
 your character name and world, what you do in the session (maps, queue, state), hashed names of your party so only
 they can find the session, and for Lost Kitty your zone, instance and whether you're loading/teleporting/busy (can be
 turned off) plus, only if you turn it on, a rough distance to the treasure (at it, near, far). Never chat, account data,
-other characters, your position or where you walk. The relay is a small
+other characters, your position or where you walk. Your loot, gil and costs are sent only if you turn on "Share my
+loot with the party". Market prices: only with "Get market prices from Universalis" on, item ids and your world or data
+center name go to universalis.app (no character name). The relay is a small
 Cloudflare Worker (`relay/`); the protocol is in `docs/protocol.md`.
 
 ## Testing checklist
@@ -52,6 +63,8 @@ See `docs/PROGRESS.md` ("In-game checks"). Most useful right now:
 3. Cross-world parties: the automatic join should now work (fixed after a report); please confirm.
 4. Lost Kitty: one player waits in another zone for 3+ minutes; both should see "Wrong zone", and reaching the zone
    shows "Lost kitty reunited".
+5. Profit Tracker: open a coffer and check that the gil and items you received appear (and nothing you didn't get).
+   Teleport with Kitty Express and check the teleport cost matches what you paid.
 
 Report problems with what you did, what you expected, and what happened; `/lk debug` → Copy helps.
 

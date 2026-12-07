@@ -71,4 +71,8 @@ public static class Ops
     public const string DecisionClose = "decision.close";
     public const string DecisionCancel = "decision.cancel";
     public const string DecisionOutcome = "decision.outcome";
+    public const string LootAdd = "loot.add";
+    public const string LootUpdate = "loot.update";
+    public const string ExpenseAdd = "expense.add";
+    public const string ExpenseUpdate = "expense.update";
 }

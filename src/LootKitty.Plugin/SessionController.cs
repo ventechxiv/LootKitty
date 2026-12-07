@@ -180,6 +180,7 @@ internal sealed class SessionController : IDisposable
             Name = name, StartedUtc = DateTimeOffset.UtcNow, State = SessionState.Preparing,
             Participants = [new Participant { Name = LocalName, World = WorldName }],
         });
+        var localLoot = localEngine is { IsActive: true } running ? running.Data : null;
         if (localEngine is not null)
         {
             // The local session continues as the shared one; its history file is replaced by the multiplayer copy.
@@ -188,6 +189,13 @@ internal sealed class SessionController : IDisposable
         }
         var data = SyncSession.NewData(RelayUrl, created.Code);
         data.Name = name;
+        if (localLoot is { } carried)
+        {
+            // Loot and costs so far stay on this PC; with "Share my loot" on they are sent one by one (EconomyService).
+            data.PrivateLoot = carried.Loot.Concat(carried.PrivateLoot).ToList();
+            data.PrivateExpenses = carried.Expenses.Concat(carried.PrivateExpenses).ToList();
+            data.UnrankedKeys = carried.UnrankedKeys;
+        }
         AttachSync(new SyncSession(data, LocalName, WorldName, TimeProvider.System, log, snapshot), connect: true);
         LastMessage = $"Multiplayer session created. Share the code {FormatCode(created.Code)} with your party.";
         Save();

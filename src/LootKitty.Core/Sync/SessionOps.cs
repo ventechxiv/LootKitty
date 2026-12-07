@@ -102,6 +102,28 @@ public static class SessionOps
             case Ops.DecisionOutcome:
                 return engine.RecordOutcome(Id(a, "id"), a["actualChoice"]?.GetValue<int>(), Enum<Dungeon.DecisionResult>(a, "result"),
                     a["selector"]?.GetValue<string>(), a["finalChamber"]?.GetValue<bool>() ?? false, actor);
+            case Ops.LootAdd:
+                return engine.AddLoot(new Economy.LootRecord
+                {
+                    Id = Id(a, "id"), PlayerKey = Str(a, "player"), MapId = OptId(a, "mapId"), ItemId = a["itemId"]!.GetValue<uint>(),
+                    ItemName = Str(a, "name"), Quantity = a["quantity"]!.GetValue<long>(), Hq = a["hq"]?.GetValue<bool>() ?? false,
+                    Trade = Enum<Economy.ItemTrade>(a, "trade"), InDungeon = a["inDungeon"]?.GetValue<bool>() ?? false,
+                    SoldFor = a["soldFor"]?.GetValue<long>(), Source = Enum<Economy.EconomySource>(a, "source"),
+                    Removed = a["removed"]?.GetValue<bool>() ?? false, Utc = OptUtc(a),
+                }, actor);
+            case Ops.LootUpdate:
+                return engine.CorrectLoot(Id(a, "id"), a["quantity"]!.GetValue<long>(), a["soldFor"]?.GetValue<long>(),
+                    a["removed"]?.GetValue<bool>() ?? false, OptId(a, "mapId"), actor);
+            case Ops.ExpenseAdd:
+                return engine.AddExpense(new Economy.ExpenseRecord
+                {
+                    Id = Id(a, "id"), PlayerKey = Str(a, "player"), MapId = OptId(a, "mapId"), Kind = Enum<Economy.ExpenseKind>(a, "kind"),
+                    Amount = a["amount"]!.GetValue<long>(), Note = a["note"]?.GetValue<string>() ?? "",
+                    Source = Enum<Economy.EconomySource>(a, "source"), Removed = a["removed"]?.GetValue<bool>() ?? false, Utc = OptUtc(a),
+                }, actor);
+            case Ops.ExpenseUpdate:
+                return engine.CorrectExpense(Id(a, "id"), a["amount"]!.GetValue<long>(), a["note"]?.GetValue<string>() ?? "",
+                    a["removed"]?.GetValue<bool>() ?? false, actor);
             default:
                 // A newer client's op: ignored, identically everywhere.
                 return OperationResult.Fail($"Unknown operation {e.Op}");
@@ -112,6 +134,14 @@ public static class SessionOps
         a[name]?.GetValue<string>() ?? throw new FormatException($"{name} missing");
 
     private static Guid Id(JsonObject a, string name) => Guid.Parse(Str(a, name));
+
+    private static Guid? OptId(JsonObject a, string name) => a[name]?.GetValue<string>() is { } s ? Guid.Parse(s) : null;
+
+    /// <summary>When the item was received (sent by the player, e.g. for a record published later); else the event's time.</summary>
+    private static DateTimeOffset OptUtc(JsonObject a) =>
+        a["utc"]?.GetValue<string>() is { } s
+            ? DateTimeOffset.Parse(s, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind)
+            : default;
 
     private static T Enum<T>(JsonObject a, string name) where T : struct, System.Enum =>
         System.Enum.TryParse<T>(Str(a, name), ignoreCase: false, out var v) && System.Enum.IsDefined(v)

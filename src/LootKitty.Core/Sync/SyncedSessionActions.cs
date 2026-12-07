@@ -99,6 +99,85 @@ public sealed class SyncedSessionActions(SyncSession sync) : ISessionActions
             ["id"] = id.ToString(), ["actualChoice"] = actualChoice, ["result"] = result.ToString(), ["selector"] = selectorKey, ["finalChamber"] = finalChamber,
         }, "record what happened at the door");
 
+    // ---- Loot and costs ------------------------------------------------------------------------------------------
+
+    private string MyKey => sync.Data.Participants.FirstOrDefault(p => p.MemberId == sync.MemberId)?.Key ?? "";
+    private readonly HashSet<Guid> published = [];
+
+    private OperationResult MayRecordFor(string playerKey, string what) =>
+        playerKey == MyKey || sync.IsHost ? OperationResult.Success() : OperationResult.Fail($"Only the player or the host can {what}.");
+
+    public static JsonObject LootArgs(Economy.LootRecord r) => new()
+    {
+        ["id"] = r.Id.ToString(), ["player"] = r.PlayerKey, ["mapId"] = r.MapId?.ToString(), ["itemId"] = r.ItemId, ["name"] = r.ItemName,
+        ["quantity"] = r.Quantity, ["hq"] = r.Hq, ["trade"] = r.Trade.ToString(), ["inDungeon"] = r.InDungeon, ["soldFor"] = r.SoldFor,
+        ["source"] = r.Source.ToString(), ["removed"] = r.Removed, ["utc"] = r.Utc == default ? null : r.Utc.ToString("O"),
+    };
+
+    public static JsonObject ExpenseArgs(Economy.ExpenseRecord r) => new()
+    {
+        ["id"] = r.Id.ToString(), ["player"] = r.PlayerKey, ["mapId"] = r.MapId?.ToString(), ["kind"] = r.Kind.ToString(), ["amount"] = r.Amount,
+        ["note"] = r.Note, ["source"] = r.Source.ToString(), ["removed"] = r.Removed, ["utc"] = r.Utc == default ? null : r.Utc.ToString("O"),
+    };
+
+    public OperationResult RecordLoot(Economy.LootRecord record, bool share)
+    {
+        if (!share) return sync.Engine.AddLoot(record, MyKey, privateRecord: true);
+        var may = MayRecordFor(record.PlayerKey, "record their loot");
+        return may.Ok ? sync.Send(Ops.LootAdd, LootArgs(record)) : may;
+    }
+
+    public OperationResult CorrectLoot(Guid id, long quantity, long? soldFor, bool removed, Guid? mapId)
+    {
+        if (sync.Data.PrivateLoot.Any(x => x.Id == id) && sync.Data.Loot.All(x => x.Id != id))
+            return sync.Engine.CorrectLoot(id, quantity, soldFor, removed, mapId, MyKey);
+        if (sync.Data.Loot.FirstOrDefault(x => x.Id == id) is not { } r) return OperationResult.Fail("No such loot record");
+        var may = MayRecordFor(r.PlayerKey, "correct their loot");
+        return may.Ok
+            ? sync.Send(Ops.LootUpdate, new JsonObject { ["id"] = id.ToString(), ["quantity"] = quantity, ["soldFor"] = soldFor, ["removed"] = removed, ["mapId"] = mapId?.ToString() })
+            : may;
+    }
+
+    public OperationResult RecordExpense(Economy.ExpenseRecord record, bool share)
+    {
+        if (!share) return sync.Engine.AddExpense(record, MyKey, privateRecord: true);
+        var may = MayRecordFor(record.PlayerKey, "record their costs");
+        return may.Ok ? sync.Send(Ops.ExpenseAdd, ExpenseArgs(record)) : may;
+    }
+
+    public OperationResult CorrectExpense(Guid id, long amount, string note, bool removed)
+    {
+        if (sync.Data.PrivateExpenses.Any(x => x.Id == id) && sync.Data.Expenses.All(x => x.Id != id))
+            return sync.Engine.CorrectExpense(id, amount, note, removed, MyKey);
+        if (sync.Data.Expenses.FirstOrDefault(x => x.Id == id) is not { } r) return OperationResult.Fail("No such cost record");
+        var may = MayRecordFor(r.PlayerKey, "correct their costs");
+        return may.Ok
+            ? sync.Send(Ops.ExpenseUpdate, new JsonObject { ["id"] = id.ToString(), ["amount"] = amount, ["note"] = note, ["removed"] = removed })
+            : may;
+    }
+
+    /// <summary>
+    /// "Share my loot" turned on (or a local session became multiplayer): sends one record kept on this PC to the session.
+    /// Call it now and then, not in a loop: the relay allows 20 commands per 10 s. The private copy goes when the shared one arrives.
+    /// </summary>
+    /// <returns>True if something was sent.</returns>
+    public bool PublishOnePrivate()
+    {
+        if (sync.Status != SyncStatus.Online || !sync.Data.Imported) return false;
+        bool Mine(string key) => key == MyKey || sync.IsHost;
+        if (sync.Data.PrivateLoot.FirstOrDefault(r => Mine(r.PlayerKey) && !published.Contains(r.Id) && sync.Data.Participants.Any(p => p.Key == r.PlayerKey)) is { } loot)
+        {
+            published.Add(loot.Id);
+            return sync.Send(Ops.LootAdd, LootArgs(loot)).Ok;
+        }
+        if (sync.Data.PrivateExpenses.FirstOrDefault(r => Mine(r.PlayerKey) && !published.Contains(r.Id) && sync.Data.Participants.Any(p => p.Key == r.PlayerKey)) is { } cost)
+        {
+            published.Add(cost.Id);
+            return sync.Send(Ops.ExpenseAdd, ExpenseArgs(cost)).Ok;
+        }
+        return false;
+    }
+
     /// <summary>Host: ends the session for everyone. Others: leave it (it goes on without them).</summary>
     public OperationResult End() => sync.IsHost
         ? sync.Send(Ops.SessionEnd, [])
