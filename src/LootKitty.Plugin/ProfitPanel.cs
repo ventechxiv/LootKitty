@@ -39,7 +39,7 @@ internal sealed class ProfitPanel(SessionController sessions, EconomyService eco
             Theme.Hint("Start a session on the Dashboard; loot you receive at treasure maps then appears here.");
             return;
         }
-        var report = ProfitCalculator.Build(engine.Data, engine.AllLoot, engine.AllExpenses, economy.Price, DateTimeOffset.UtcNow);
+        var report = economy.Report(engine);
         DrawSummary(report);
         if (message.Length > 0) ImGui.TextColored(Theme.Pink, message);
         ImGui.Separator();

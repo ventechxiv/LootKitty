@@ -215,6 +215,9 @@ Owner's request: in a party, starting a session should just be multiplayer, with
 3. A portal appears after the coffer: the map shows "Portal opened" and the state goes to Portal decision; entering it goes to Inside dungeon.
 4. Try each voting mode once; turn off teasing titles and check the awards' neutral names.
 
+### In-game results (2026-12-07, owner, solo)
+- Check 3, first half passed: a portal appeared after the coffer and LootKitty recorded it correctly. The portal wasn't entered (solo test), so "entering it goes to Inside dungeon" and the door checks (1, 2) are still open for a party night.
+
 ### Known limitations
 - Shifting dungeons (Altars, Oubliettes, Gymnasion) use a roulette, not gates: only the vote and manual outcome apply there.
 - Players without LootKitty can't vote (the host can record their door by hand).
@@ -259,6 +262,10 @@ Owner's request: in a party, starting a session should just be multiplayer, with
 ### To do by the owner
 - Redeploy the relay (`npx.cmd wrangler deploy` in `relay/`): sharing loot needs it.
 
+### In-game results (2026-12-07, owner)
+- Coffer loot recorded by itself: 3,430 gil and 4 kinds of items (HQ seen), tied to the Ophiotauroskin map. So gil changes do arrive as inventory events.
+- Kitty Express teleport and the Dashboard door vote work.
+
 ### In-game checks
 1. Open a coffer: `/lk debug` → Loot shows an "Inventory:" line, and the Profit Tracker lists the gil and items you received. Please send the Loot lines: whether gil changes come through as inventory events is not verified yet.
 2. Buy something from a vendor near the coffer: it is not recorded ("looks like a purchase").
@@ -274,5 +281,35 @@ Owner's request: in a party, starting a session should just be multiplayer, with
 - Values of past loot use today's prices.
 - Not built yet: Gambler Supreme, Professional Floor Inspector, Certified Bad Influence, RNG's Favorite Kitty (no recorded data for them yet).
 
+## Phase 7 — Overlay, notices, reliability, privacy (built 2026-12-07; released as 0.5.0.0 for testing; in-game check pending)
+
+### Done
+- Compact overlay (`OverlayWindow`, `/lk overlay`, header button, Settings → Overlay). What it shows comes from the shared session (`Core/Overlay/OverlayModes`):
+  - Travel: Kitty Express in compact form (destination, teleport, flag, arrivals).
+  - Treasure: the current map, its status, doors opened, session progress, this map's loot.
+  - Vote: the dashboard vote panel at 1.6× (votes right on the overlay); the result stays a minute, and the panel stays until the door is recorded.
+  - After a map: its rewards and tonight's estimated profit, then travel. Three minutes after the map is marked done (also while still inside the dungeon).
+  - Movable, resizable, Lock button, opacity. Hidden in cutscenes and other duties (treasure content never counts as another duty), optionally in combat and without a session. It never opens anything by itself; closing it is remembered.
+- Notices: every chat notice goes through one `Notifier` (Core `NoticeQueue`): local chat only, one line every 2 s at most, repeats dropped per key, a backlog of 4 at most (oldest dropped). Host reminders show even with notices off.
+  - New: arrivals ("The treasure train is waiting for the remaining kitties (2/4 at the treasure)", then "All 4 kitties are at the treasure" only if someone waited), once per destination. Loot summary per map, 20 s after the map is marked done. Both can be turned off.
+- Reliability: every game-event handler (framework update, zone change, chat log, inventory) runs through `Guard`, so an exception is logged (at most once a minute per handler, with a count) and the next event tries again. Universalis failures back off from 6 s up to 5 min, longer if Universalis sends Retry-After.
+- Performance: the profit report is cached for 1 s (overlay, dashboard and Profit Tracker share it); item search caches the last query; progress bars are skipped with Reduced animation.
+- Privacy: Settings → Privacy says what is shared right now, with "Stop sharing everything" (multiplayer, zone, distance, loot, Universalis off; the session continues on this PC) and "Delete session history" (two clicks; the running session is kept).
+- Packaging: manifest `Changelog`, description and commands updated (version not bumped yet).
+- Tests: C# 241 (+7: overlay modes through a night, notice queue, arrival notices, loot summary text, price retries, history deletion). No protocol change; relay unchanged.
+
+### In-game checks
+1. `/lk overlay`: move it, resize it, Lock, change opacity in Settings. Close it with the X and reload: it stays closed.
+2. Map night: the overlay shows Kitty Express while travelling, the treasure at the coffer, the vote when a door vote opens (vote from it), and the rewards after the map is marked done.
+3. Cutscene or another duty (a roulette): the overlay hides. Treasure dungeon: it stays.
+4. Two players: the first one at the treasure sees "waiting for the remaining kitties", then "All 2 kitties are at the treasure" when the other arrives.
+5. About 20 s after marking a map done: "Loot recorded: … from …".
+6. Settings → Privacy: the summary matches your settings; Stop sharing everything turns them all off; Delete session history empties the History tab.
+
+### Known limitations
+- No icon yet (the manifest has no IconUrl).
+- The overlay is one window; it doesn't split into separate travel/vote widgets.
+- Multiplayer testing with 8 real players hasn't happened; the 8-client end-to-end test covers the relay.
+
 ## Pending
-- Phase 7 — overlay, notifications, polish, packaging.
+- Relay redeploy still needed for shared loot (Phase 6).

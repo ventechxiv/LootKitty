@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using LootKitty.Core.Diagnostics;
 using LootKitty.Core.Economy;
+using LootKitty.Core.Notifications;
 using LootKitty.Core.Sessions;
 using LootKitty.Core.Settings;
 using LootKitty.Core.Sync;
@@ -35,6 +36,8 @@ internal sealed class EconomyService : IDisposable
     private readonly KittyExpressService express;
     private readonly IGameInventory inventory;
     private readonly IFramework framework;
+    private readonly Notifier notices;
+    private readonly HashSet<Guid> summarized = [];
     private readonly IClientState clientState;
     private readonly IPlayerState playerState;
     private readonly IObjectTable objects;
@@ -48,10 +51,11 @@ internal sealed class EconomyService : IDisposable
     private DateTime nextTick;
     private DateTime nextPublish;
     private DateTime nextFetch;
+    private int priceFailures;
     private volatile bool fetching;
 
     public EconomyService(SessionController sessions, LootKittySettings settings, DungeonService dungeon, KittyExpressService express,
-        IGameInventory inventory, IFramework framework, IClientState clientState, IPlayerState playerState, IObjectTable objects, IDataManager data, DebugLog log)
+        IGameInventory inventory, IFramework framework, IClientState clientState, IPlayerState playerState, IObjectTable objects, IDataManager data, Notifier notices, DebugLog log)
     {
         this.sessions = sessions;
         this.settings = settings;
@@ -59,6 +63,7 @@ internal sealed class EconomyService : IDisposable
         this.express = express;
         this.inventory = inventory;
         this.framework = framework;
+        this.notices = notices;
         this.clientState = clientState;
         this.playerState = playerState;
         this.objects = objects;
@@ -80,6 +85,18 @@ internal sealed class EconomyService : IDisposable
     public PriceBook Prices { get; }
     public TreasureContext Context => current;
     public string LastPriceMessage { get; private set; } = "";
+
+    private (DateTime At, SessionData Data, ProfitReport Report)? cachedReport;
+
+    /// <summary>The session's profit report, rebuilt at most once a second (the windows draw every frame).</summary>
+    public ProfitReport Report(SessionEngine engine)
+    {
+        var now = DateTime.UtcNow;
+        if (cachedReport is { } c && c.Data == engine.Data && now - c.At < TimeSpan.FromSeconds(1)) return c.Report;
+        var report = ProfitCalculator.Build(engine.Data, engine.AllLoot, engine.AllExpenses, Price, DateTimeOffset.UtcNow);
+        cachedReport = (now, engine.Data, report);
+        return report;
+    }
 
     /// <summary>Unit price of an item with the player's pricing settings.</summary>
     public PriceQuote? Price(uint itemId, bool hq) =>
@@ -107,9 +124,12 @@ internal sealed class EconomyService : IDisposable
     }
 
     /// <summary>Items whose name contains <paramref name="text"/> (for adding loot by hand).</summary>
+    private (string Text, IReadOnlyList<(uint Id, string Name)> Results) lastSearch = ("", []);
+
     public IReadOnlyList<(uint Id, string Name)> Search(string text, int max = 12)
     {
         if (text.Trim().Length < 2) return [];
+        if (lastSearch.Text == text) return lastSearch.Results;
         var results = new List<(uint, string)>();
         foreach (var item in data.GetExcelSheet<Item>())
         {
@@ -118,6 +138,7 @@ internal sealed class EconomyService : IDisposable
             results.Add((item.RowId, name));
             if (results.Count >= max) break;
         }
+        lastSearch = (text, results);
         return results;
     }
 
@@ -128,7 +149,9 @@ internal sealed class EconomyService : IDisposable
             or GameInventoryType.Currency or GameInventoryType.Crystals
         || (t >= GameInventoryType.ArmoryOffHand && t <= GameInventoryType.ArmoryMainHand);
 
-    private void OnInventoryChanged(IReadOnlyCollection<InventoryEventArgs> events)
+    private void OnInventoryChanged(IReadOnlyCollection<InventoryEventArgs> events) => Guard.Run(log, "EconomyService inventory", () => OnInventoryChangedCore(events));
+
+    private void OnInventoryChangedCore(IReadOnlyCollection<InventoryEventArgs> events)
     {
         if (!settings.TrackLoot || sessions.Engine is not { IsActive: true } engine || sessions.Actions is null) return;
         var batch = new List<InventoryChange>();
@@ -197,7 +220,9 @@ internal sealed class EconomyService : IDisposable
 
     // ---- Every second ----------------------------------------------------------------------------------------------
 
-    private void OnUpdate(IFramework _)
+    private void OnUpdate(IFramework f) => Guard.Run(log, "EconomyService update", () => OnUpdateCore(f));
+
+    private void OnUpdateCore(IFramework _)
     {
         while (onFramework.TryDequeue(out var a)) a();
         var now = DateTime.UtcNow;
@@ -213,6 +238,7 @@ internal sealed class EconomyService : IDisposable
             SessionStateRules.IsInsideTreasureContent(engine.State) || engine.State == SessionState.RecordingRewards);
 
         RememberUnranked(engine);
+        SummarizeFinishedMap(engine);
         if (settings.ShareLoot && sessions.Actions is SyncedSessionActions synced && now >= nextPublish)
         {
             nextPublish = now + TimeSpan.FromSeconds(2);
@@ -220,6 +246,23 @@ internal sealed class EconomyService : IDisposable
         }
         if (settings.UseUniversalis && settings.PriceMethod != PriceMethod.Manual && !fetching && now >= nextFetch) FetchPrices(engine);
     }
+
+    /// <summary>
+    /// Once per finished map, a local chat line with what this PC recorded from it (yours, plus the party's if they
+    /// share). Waits a little after the map is marked done so the coffer's items have arrived.
+    /// </summary>
+    private void SummarizeFinishedMap(SessionEngine engine)
+    {
+        if (!settings.LootNotices || !settings.TrackLoot) return;
+        var utc = DateTimeOffset.UtcNow;
+        if (Core.Overlay.OverlayModes.LastFinished(engine.Data, utc) is not { CompletedUtc: { } done } map || utc - done < LootSummaryDelay || !summarized.Add(map.Id)) return;
+        var loot = engine.AllLoot.Where(r => r.MapId == map.Id && !r.Removed).ToList();
+        if (loot.Count == 0) return;
+        var line = ProfitCalculator.Line("map", "", loot, [], Price);
+        notices.Post("loot:" + map.Id, TrainMessages.LootSummary(settings.PlayfulMessages, ProfitCalculator.MapLabel(map), line.DirectGil, loot.Count(r => !r.IsGil), line.EstimatedValue));
+    }
+
+    private static readonly TimeSpan LootSummaryDelay = TimeSpan.FromSeconds(20);
 
     private bool AtTreasure(SessionEngine engine)
     {
@@ -255,6 +298,16 @@ internal sealed class EconomyService : IDisposable
         return settings.PriceScope == PriceScope.World ? world.Name.ExtractText() : world.DataCenter.ValueNullable?.Name.ExtractText() ?? "";
     }
 
+/// <summary>Waits longer after each failure (and at least as long as Universalis asks), so a busy or down service isn't hammered.</summary>
+    private void PriceFailed(string why, TimeSpan? retryAfter)
+    {
+        priceFailures++;
+        var wait = RetryDelay.After(priceFailures, retryAfter);
+        nextFetch = DateTime.UtcNow + wait;
+        LastPriceMessage = $"{why}; trying again in {(wait.TotalMinutes >= 1 ? $"{wait.TotalMinutes:0} min" : $"{wait.TotalSeconds:0} s")}.";
+        log.Add(DebugCategory.Profit, LastPriceMessage);
+    }
+
     private void FetchPrices(SessionEngine engine)
     {
         var market = Market();
@@ -274,13 +327,15 @@ internal sealed class EconomyService : IDisposable
                 using var response = await Http.GetAsync(url).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
-                    onFramework.Enqueue(() => LastPriceMessage = $"Universalis answered {(int)response.StatusCode}; trying again later.");
+                    var retryAfter = response.Headers.RetryAfter?.Delta;
+                    onFramework.Enqueue(() => PriceFailed($"Universalis answered {(int)response.StatusCode}", retryAfter));
                     return;
                 }
                 var json = JsonNode.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
                 var items = UniversalisParser.Parse(json, DateTimeOffset.UtcNow);
                 onFramework.Enqueue(() =>
                 {
+                    priceFailures = 0;
                     if (Prices.Market != market) return;
                     Prices.Store(items.Values);
                     LastPriceMessage = $"Prices updated from Universalis ({market}, {items.Count} items).";
@@ -289,11 +344,7 @@ internal sealed class EconomyService : IDisposable
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidOperationException)
             {
-                onFramework.Enqueue(() =>
-                {
-                    LastPriceMessage = "Couldn't reach Universalis: " + ex.Message;
-                    log.Add(DebugCategory.Profit, LastPriceMessage);
-                });
+                onFramework.Enqueue(() => PriceFailed("Couldn't reach Universalis: " + ex.Message, null));
             }
             finally
             {

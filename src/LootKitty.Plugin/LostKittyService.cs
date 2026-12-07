@@ -31,11 +31,11 @@ internal sealed class LostKittyService : IDisposable
     private readonly IObjectTable objects;
     private readonly ICondition condition;
     private readonly IPartyList party;
-    private readonly IChatGui chat;
+    private readonly Notifier notices;
+    private readonly ArrivalNotices arrivals = new();
     private readonly DebugLog log;
     private readonly LostKittyTracker tracker = new(TimeProvider.System);
     private readonly StatusReporter reporter = new(TimeProvider.System);
-    private readonly NoticeRateLimiter limiter = new(TimeProvider.System, TimeSpan.FromMinutes(2));
     private readonly HashSet<uint> travelActions;
     private DateTime nextTick;
     private SyncSession? subscribed;
@@ -43,7 +43,7 @@ internal sealed class LostKittyService : IDisposable
     private bool wasLost;
 
     public LostKittyService(SessionController sessions, KittyExpressService express, LootKittySettings settings, IFramework framework,
-        IClientState clientState, IObjectTable objects, ICondition condition, IPartyList party, IChatGui chat, IDataManager data, DebugLog log)
+        IClientState clientState, IObjectTable objects, ICondition condition, IPartyList party, Notifier notices, IDataManager data, DebugLog log)
     {
         this.sessions = sessions;
         this.express = express;
@@ -53,7 +53,7 @@ internal sealed class LostKittyService : IDisposable
         this.objects = objects;
         this.condition = condition;
         this.party = party;
-        this.chat = chat;
+        this.notices = notices;
         this.log = log;
         travelActions = FindTravelActions(data, log);
         framework.Update += OnUpdate;
@@ -97,7 +97,9 @@ internal sealed class LostKittyService : IDisposable
         return found;
     }
 
-    private void OnUpdate(IFramework _)
+    private void OnUpdate(IFramework f) => Guard.Run(log, "LostKittyService update", () => OnUpdateCore(f));
+
+    private void OnUpdateCore(IFramework _)
     {
         var now = DateTime.UtcNow;
         if (now < nextTick) return;
@@ -128,6 +130,9 @@ internal sealed class LostKittyService : IDisposable
 
         foreach (var incident in Board.NewIncidents) OnIncident(incident, engine.Data);
         NoticeIfLost(destination);
+        if (settings.ArrivalNotices && LostKittyTracker.LostDetectionApplies(engine.State)
+            && arrivals.Check(engine.Data.DestinationRevision, Me?.Status == TravelStatus.AtTreasureLocation, Board.AtTreasure, Board.Total, settings.PlayfulMessages) is { } arrival)
+            notices.Post("arrival:" + engine.Data.DestinationRevision + ":" + Board.AtTreasure, arrival);
     }
 
     private void Clear()
@@ -262,8 +267,8 @@ internal sealed class LostKittyService : IDisposable
     private void OnIncident(LostKittyIncident incident, SessionData data)
     {
         log.Add(DebugCategory.LostKitty, $"Lost Kitty: {incident.Name} {incident.Kind} after {incident.Delay.TotalSeconds:0} s (rev {incident.DestinationRevision})");
-        if (incident.Kind == IncidentKind.Reunion && settings.ChatNotifications && settings.PlayfulMessages && limiter.TryAcquire("reunion:" + incident.MemberKey))
-            chat.Print("[LootKitty] " + KittyMessages.Reunion(true, incident.Name));
+        if (incident.Kind == IncidentKind.Reunion && settings.PlayfulMessages)
+            notices.Post("reunion:" + incident.MemberKey, KittyMessages.Reunion(true, incident.Name), TimeSpan.FromMinutes(2));
 
         // One copy of the statistics: the host records (in a local session, this client).
         var actions = sessions.Actions;
@@ -284,12 +289,12 @@ internal sealed class LostKittyService : IDisposable
     private void NoticeIfLost(Core.Queue.TreasureLocation? destination)
     {
         var lost = Me?.IsLost == true;
-        if (lost && !wasLost && destination is not null && settings.ChatNotifications)
+        if (lost && !wasLost && destination is not null)
         {
             var text = Me!.Status == TravelStatus.WrongInstance && PartyInstance() is { } inst
                 ? KittyMessages.YouSeemInWrongInstance(settings.PlayfulMessages, inst)
                 : KittyMessages.YouSeemLost(settings.PlayfulMessages, destination.ZoneName);
-            if (limiter.TryAcquire("me-lost")) chat.Print("[LootKitty] " + text + " (/lk express)");
+            notices.Post("me-lost", text + " (/lk express)", TimeSpan.FromMinutes(2));
         }
         wasLost = lost;
     }
@@ -306,7 +311,7 @@ internal sealed class LostKittyService : IDisposable
         LastNudge = KittyMessages.Nudge(settings.PlayfulMessages, from, zone);
         log.Add(DebugCategory.LostKitty, "Reminder received from " + from);
         // A reminder was asked for by the host, so it shows even when other notices are off; it is never sent anywhere.
-        chat.Print("[LootKitty] " + LastNudge + " (/lk express)");
+        notices.Post("nudge", LastNudge + " (/lk express)", TimeSpan.FromSeconds(20), always: true);
     }
 
     /// <summary>Host: reminds a member where the party is. Returns a message for the UI.</summary>

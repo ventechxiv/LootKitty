@@ -40,6 +40,7 @@ internal sealed class DungeonService : IDisposable
     private readonly IFramework framework;
     private readonly IClientState clientState;
     private readonly IChatGui chat;
+    private readonly Notifier notices;
     private readonly DebugLog log;
     private readonly HashSet<uint> dungeonTerritories = [];
     private (string Key, DateTime Utc)? lastSelector;
@@ -48,13 +49,14 @@ internal sealed class DungeonService : IDisposable
     private Guid announcedResult;
     private DateTime nextTick;
 
-    public DungeonService(SessionController sessions, LootKittySettings settings, IFramework framework, IClientState clientState, IChatGui chat, IDataManager data, DebugLog log)
+    public DungeonService(SessionController sessions, LootKittySettings settings, IFramework framework, IClientState clientState, IChatGui chat, Notifier notices, IDataManager data, DebugLog log)
     {
         this.sessions = sessions;
         this.settings = settings;
         this.framework = framework;
         this.clientState = clientState;
         this.chat = chat;
+        this.notices = notices;
         this.log = log;
         LoadTerritories(data);
         chat.LogMessage += OnLogMessage;
@@ -95,7 +97,9 @@ internal sealed class DungeonService : IDisposable
 
     // ---- Game messages ---------------------------------------------------------------------------------------------
 
-    private void OnLogMessage(ILogMessage message)
+    private void OnLogMessage(ILogMessage message) => Guard.Run(log, "DungeonService log message", () => OnLogMessageCore(message));
+
+    private void OnLogMessageCore(ILogMessage message)
     {
         var id = message.LogMessageId;
         if (id is not (PortalAppeared or HandOnGate or GateWontOpen or GateGlows or TwoGateGlows or ChamberOpens) && !InTreasureDungeon) return;
@@ -151,7 +155,9 @@ internal sealed class DungeonService : IDisposable
         log.Add(DebugCategory.Dungeon, "Portal recorded for " + current.Owner);
     }
 
-    private void OnTerritoryChanged(uint territory)
+    private void OnTerritoryChanged(uint territory) => Guard.Run(log, "DungeonService zone change", () => OnTerritoryChangedCore(territory));
+
+    private void OnTerritoryChangedCore(uint territory)
     {
         if (!dungeonTerritories.Contains(territory) || !CanRecord) return;
         var engine = sessions.Engine!;
@@ -201,7 +207,9 @@ internal sealed class DungeonService : IDisposable
 
     // ---- Notices ---------------------------------------------------------------------------------------------------
 
-    private void OnUpdate(IFramework _)
+    private void OnUpdate(IFramework f) => Guard.Run(log, "DungeonService update", () => OnUpdateCore(f));
+
+    private void OnUpdateCore(IFramework _)
     {
         var now = DateTime.UtcNow;
         if (now < nextTick) return;
@@ -214,13 +222,13 @@ internal sealed class DungeonService : IDisposable
         {
             announcedOpen = latest.Id;
             var decider = latest.DeciderKey is { } k && Voting.HasDecider(latest.Mode) ? $" {Voting.NameOf(k)} decides." : "";
-            chat.Print($"[LootKitty] {(settings.PlayfulMessages ? "Door Democracy! The kitties must choose" : "Door vote")}: chamber {latest.Floor}, {(int)(latest.ClosesUtc - utc).TotalSeconds} s.{decider} (/lk vote)");
+            notices.Post("vote-open:" + latest.Id, $"{(settings.PlayfulMessages ? "Door Democracy! The kitties must choose" : "Door vote")}: chamber {latest.Floor}, {(int)(latest.ClosesUtc - utc).TotalSeconds} s.{decider} (/lk vote)");
         }
         if (latest.Id != announcedResult && latest.IsClosed(utc) && latest.Votes.Count > 0 && latest.OpenedUtc != latest.ClosesUtc)
         {
             announcedResult = latest.Id;
             var t = Voting.Tally(latest, utc);
-            chat.Print("[LootKitty] " + (t.Winner is { } w
+            notices.Post("vote-result:" + latest.Id, (t.Winner is { } w
                 ? (settings.PlayfulMessages ? $"The kitties have spoken: {latest.Choices[w]}! Open it yourself, toebeans crossed." : $"Vote result: {latest.Choices[w]} ({t.Reason}). Open the door yourself.")
                 : $"No winner ({t.Reason})."));
         }

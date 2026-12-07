@@ -32,9 +32,8 @@ internal sealed class KittyExpressService : IDisposable
     private readonly ICondition condition;
     private readonly IAetheryteList aetheryteList;
     private readonly IPartyList party;
-    private readonly IChatGui chat;
+    private readonly Notifier notices;
     private readonly DebugLog log;
-    private readonly NoticeRateLimiter limiter = new(TimeProvider.System, TimeSpan.FromSeconds(10));
 
     private Dictionary<uint, UnlockedAetheryte> unlocked = [];
     private DateTime nextRefresh;
@@ -44,7 +43,7 @@ internal sealed class KittyExpressService : IDisposable
 
     public KittyExpressService(SessionController sessions, TreasureCatalog catalog, IReadOnlyList<AetheryteInfo> aetherytes, IReadOnlyDictionary<uint, uint> zoneFallback,
         LootKittySettings settings, Action saveSettings, IFramework framework, IClientState clientState, ICondition condition,
-        IAetheryteList aetheryteList, IPartyList party, IChatGui chat, DebugLog log)
+        IAetheryteList aetheryteList, IPartyList party, Notifier notices, DebugLog log)
     {
         this.sessions = sessions;
         this.catalog = catalog;
@@ -57,7 +56,7 @@ internal sealed class KittyExpressService : IDisposable
         this.condition = condition;
         this.aetheryteList = aetheryteList;
         this.party = party;
-        this.chat = chat;
+        this.notices = notices;
         this.log = log;
         framework.Update += OnUpdate;
         clientState.TerritoryChanged += OnTerritoryChanged;
@@ -160,7 +159,9 @@ internal sealed class KittyExpressService : IDisposable
 
     public string OpenMap(TreasureLocation location) => GameActions.OpenMap(location, catalog) ? "" : "Couldn't open the map.";
 
-    private void OnTerritoryChanged(uint territory)
+    private void OnTerritoryChanged(uint territory) => Guard.Run(log, "KittyExpressService zone change", () => OnTerritoryChangedCore(territory));
+
+    private void OnTerritoryChangedCore(uint territory)
     {
         if (pendingTeleport is not { } p) return;
         pendingTeleport = null;
@@ -180,7 +181,9 @@ internal sealed class KittyExpressService : IDisposable
 
     private (int Revision, TreasureLocation Location)? pendingFlag;
 
-    private void OnUpdate(IFramework _)
+    private void OnUpdate(IFramework f) => Guard.Run(log, "KittyExpressService update", () => OnUpdateCore(f));
+
+    private void OnUpdateCore(IFramework _)
     {
         var now = DateTime.UtcNow;
         if (now >= nextRefresh)
@@ -242,8 +245,7 @@ internal sealed class KittyExpressService : IDisposable
     private void Notify(string key, string message)
     {
         log.Add(DebugCategory.Destination, "Notice: " + message);
-        if (!settings.ChatNotifications || !limiter.TryAcquire(key)) return;
-        chat.Print($"[LootKitty] {message}");
+        notices.Post(key, message, TimeSpan.FromSeconds(10));
     }
 
     private void RefreshUnlocked()

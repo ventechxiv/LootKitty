@@ -120,7 +120,9 @@ internal sealed class PartySessionService : IDisposable
 
     // ---- Every second --------------------------------------------------------------------------------------------
 
-    private void OnUpdate(IFramework _)
+    private void OnUpdate(IFramework f) => Guard.Run(log, "PartySessionService update", () => OnUpdateCore(f));
+
+    private void OnUpdateCore(IFramework _)
     {
         var now = DateTime.UtcNow;
         if (now < nextTick) return;

@@ -56,6 +56,10 @@ public sealed class LootKittySettings
     public Dictionary<uint, long> ManualPrices { get; set; } = [];
     /// <summary>Record the gil a Kitty Express teleport actually cost.</summary>
     public bool TrackTeleportCosts { get; set; } = true;
+    /// <summary>Local notice when a map's loot was recorded ("+3,430 gil and 4 items").</summary>
+    public bool LootNotices { get; set; } = true;
+    /// <summary>Local notice when you reach the treasure before the others, and when the last kitty arrives.</summary>
+    public bool ArrivalNotices { get; set; } = true;
     /// <summary>Funny lines in the recap (each based on something that happened).</summary>
     public bool RecapJokes { get; set; } = true;
 
@@ -66,6 +70,19 @@ public sealed class LootKittySettings
     public bool KittyExpressNotices { get; set; } = true;
     /// <summary>Player-chosen aetheryte per territory, replacing the automatic pick.</summary>
     public Dictionary<uint, uint> AetheryteOverrides { get; set; } = [];
+
+    // Overlay
+    /// <summary>The compact overlay: what matters right now (travel, treasure, vote, rewards) without the main window.</summary>
+    public bool ShowOverlay { get; set; }
+    /// <summary>Locked: can't be moved or resized by accident.</summary>
+    public bool OverlayLocked { get; set; }
+    /// <summary>Background opacity, 0.2 to 1.</summary>
+    public float OverlayOpacity { get; set; } = 0.85f;
+    public bool OverlayHideInCombat { get; set; }
+    public bool OverlayHideInCutscenes { get; set; } = true;
+    /// <summary>Hide in duties other than treasure dungeons (e.g. a roulette while the session waits).</summary>
+    public bool OverlayHideInOtherDuties { get; set; } = true;
+    public bool OverlayHideWithoutSession { get; set; } = true;
 
     // Interface
     public bool ReducedAnimation { get; set; }

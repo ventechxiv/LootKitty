@@ -65,7 +65,9 @@ internal sealed class SessionController : IDisposable
         connection?.Dispose();
     }
 
-    private void OnUpdate(IFramework _)
+    private void OnUpdate(IFramework f) => Guard.Run(log, "SessionController update", () => OnUpdateCore(f));
+
+    private void OnUpdateCore(IFramework _)
     {
         while (onFramework.TryDequeue(out var a)) a();
         if (wantConnection && connection is null && Sync is not null && playerState.IsLoaded) Connect();

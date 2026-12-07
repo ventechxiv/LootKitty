@@ -19,7 +19,7 @@ internal sealed class MapDetectionService : IDisposable
     private readonly IFramework framework;
     private readonly IClientState clientState;
     private readonly ICondition condition;
-    private readonly IChatGui chat;
+    private readonly Notifier notices;
     private readonly SessionController sessions;
     private readonly TreasureCatalog catalog;
     private readonly LootKittySettings settings;
@@ -33,13 +33,13 @@ internal sealed class MapDetectionService : IDisposable
     // local session it came from, but it is a new queue that has never seen the map.
     private object? handledData;
 
-    public MapDetectionService(IFramework framework, IClientState clientState, ICondition condition, IChatGui chat,
+    public MapDetectionService(IFramework framework, IClientState clientState, ICondition condition, Notifier notices,
         SessionController sessions, TreasureCatalog catalog, LootKittySettings settings, DebugLog log)
     {
         this.framework = framework;
         this.clientState = clientState;
         this.condition = condition;
-        this.chat = chat;
+        this.notices = notices;
         this.sessions = sessions;
         this.catalog = catalog;
         this.settings = settings;
@@ -52,7 +52,9 @@ internal sealed class MapDetectionService : IDisposable
 
     public void Dispose() => framework.Update -= OnUpdate;
 
-    private void OnUpdate(IFramework _)
+    private void OnUpdate(IFramework f) => Guard.Run(log, "MapDetectionService update", () => OnUpdateCore(f));
+
+    private void OnUpdateCore(IFramework _)
     {
         var now = DateTime.UtcNow;
         if (now < nextCheck) return;
@@ -91,7 +93,7 @@ internal sealed class MapDetectionService : IDisposable
             if (result.Action == AutoFillAction.None) return;
             log.Add(DebugCategory.MapDetection, $"{result.Action}: {result.Message}");
             sessions.LastMessage = result.Message;
-            if (settings.ChatNotifications) chat.Print($"[LootKitty] {result.Message}");
+            notices.Post("autofill:" + result.Action, result.Message, TimeSpan.FromSeconds(5));
         }
         catch (Exception ex)
         {

@@ -44,6 +44,7 @@ internal sealed class MainWindow : Window
     private readonly EconomyService economy;
     private readonly ProfitPanel profit;
     private readonly LeaderboardsPanel ranks;
+    private readonly Action<bool> showOverlay;
     private Guid? recapShown;
     private string recapText = "";
     private string lostKittyMessage = "";
@@ -65,7 +66,7 @@ internal sealed class MainWindow : Window
     private string manualWorld = "";
     private IReadOnlyList<SessionSummary>? history;
 
-    public MainWindow(SessionController sessions, TreasureCatalog catalog, SessionRepository repository, LootKittySettings settings, Action saveSettings, IPartyList party, MapDetectionService detection, KittyExpressService expressService, PartySessionService partySessions, LostKittyService lostKitty, DungeonService dungeon, EconomyService economy)
+    public MainWindow(SessionController sessions, TreasureCatalog catalog, SessionRepository repository, LootKittySettings settings, Action saveSettings, IPartyList party, MapDetectionService detection, KittyExpressService expressService, PartySessionService partySessions, LostKittyService lostKitty, DungeonService dungeon, EconomyService economy, Action<bool> showOverlay)
         : base("LootKitty###LootKittyMain")
     {
         this.sessions = sessions;
@@ -79,6 +80,7 @@ internal sealed class MainWindow : Window
         this.lostKitty = lostKitty;
         doors = new DoorDemocracyPanel(sessions, dungeon, settings, saveSettings);
         this.economy = economy;
+        this.showOverlay = showOverlay;
         profit = new ProfitPanel(sessions, economy, settings, saveSettings);
         ranks = new LeaderboardsPanel(sessions, repository, economy, settings);
         express = new KittyExpressPanel(sessions, expressService, lostKitty, () => Open(MainTab.Party));
@@ -194,7 +196,7 @@ internal sealed class MainWindow : Window
         ImGui.NextColumn();
         Stat("Duration", FormatDuration(d.Duration(now)));
         Stat("Players", $"{d.Participants.Count}/8");
-        var report = Core.Economy.ProfitCalculator.Build(d, engine.AllLoot, engine.AllExpenses, economy.Price, now);
+        var report = economy.Report(engine);
         Stat("Estimated profit", report.Total.EstimatedNet == 0 && report.Total.Items == 0 && report.Total.DirectGil == 0 ? "–" : Core.Economy.ProfitCalculator.Gil(report.Total.EstimatedNet));
         if (ImGui.IsItemHovered()) ImGui.SetTooltip($"Gil and recorded sales, plus the estimated value of unsold loot ({economy.PriceNote}), minus costs. Details: Profit Tracker.");
         ImGui.Columns(1);
@@ -232,6 +234,9 @@ internal sealed class MainWindow : Window
 
         ImGui.Spacing();
         if (ImGui.Button("Next map")) sessions.Show(sessions.Actions!.Advance());
+        ImGui.SameLine();
+        if (ImGui.Button(settings.ShowOverlay ? "Hide overlay" : "Overlay")) showOverlay(!settings.ShowOverlay);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("The compact overlay: what matters right now, without this window.");
         ImGui.SameLine();
         var endLabel = sessions.Sync is { IsHost: false } ? "Leave session" : sessions.IsMultiplayer ? "End for everyone" : "End session";
         if (ImGui.Button(endLabel)) ImGui.OpenPopup("##endsession");
@@ -806,6 +811,57 @@ internal sealed class MainWindow : Window
 
     // ---- Settings ------------------------------------------------------------------------------------------------
 
+    private DateTime confirmDeleteUntil;
+    private string privacyMessage = "";
+
+    /// <summary>What leaves this PC right now, in one place, with a one-click way to stop all of it.</summary>
+    private void DrawPrivacySummary(ref bool changed)
+    {
+        var online = settings.MultiplayerConsent && sessions.Sync is not null;
+        var shared = new List<string>();
+        if (settings.MultiplayerConsent)
+        {
+            shared.Add("character name and world, session actions");
+            if (settings.ShareZone) shared.Add("zone and activity");
+            if (settings.SharePosition) shared.Add("rough distance to the treasure");
+            if (settings.ShareLoot) shared.Add("your loot and costs");
+        }
+        if (settings.UseUniversalis) shared.Add("item ids and your market to Universalis (no character data)");
+        ImGui.TextColored(Theme.Dim, shared.Count == 0
+            ? "Shared now: nothing. Everything stays on this PC."
+            : $"Shared {(online ? "in this session" : "when you're in a session")}: {string.Join("; ", shared)}.");
+        if (shared.Count > 0 && ImGui.SmallButton("Stop sharing everything"))
+        {
+            settings.MultiplayerConsent = settings.ShareZone = settings.SharePosition = settings.ShareLoot = settings.UseUniversalis = false;
+            sessions.OnConsentChanged();
+            changed = true;
+            privacyMessage = "Sharing is off. Your session continues on this PC only.";
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Turns off multiplayer, zone, distance and loot sharing, and Universalis prices. Nothing already sent can be called back, but nothing more is sent.");
+        ImGui.SameLine();
+        var confirming = DateTime.UtcNow < confirmDeleteUntil;
+        if (ImGui.SmallButton(confirming ? "Click again to delete all history" : "Delete session history"))
+        {
+            if (!confirming) confirmDeleteUntil = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            else
+            {
+                confirmDeleteUntil = DateTime.MinValue;
+                try
+                {
+                    var n = repository.DeleteHistory();
+                    history = null;
+                    privacyMessage = $"Deleted {n} finished session{(n == 1 ? "" : "s")} from this PC.";
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    privacyMessage = "Couldn't delete history: " + ex.Message;
+                }
+            }
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Finished sessions saved on this PC (History tab). The running session is kept. This can't be undone.");
+        if (privacyMessage.Length > 0) Theme.Hint(privacyMessage);
+    }
+
     private void DrawSettings()
     {
         var changed = false;
@@ -834,6 +890,7 @@ internal sealed class MainWindow : Window
         changed |= Check("Leave me out of rankings", () => settings.ExcludeMeFromRankings, v => settings.ExcludeMeFromRankings = v, null);
         changed |= Check("Track Lost Kitty statistics about me", () => settings.TrackLostKittyStats, v => settings.TrackLostKittyStats = v,
             "Wrong turns and reunions in this session's statistics (Lost Kitty of the Night).");
+        DrawPrivacySummary(ref changed);
 
         ImGui.Separator();
         Theme.Heading("Fun");
@@ -870,6 +927,35 @@ internal sealed class MainWindow : Window
             "\"Next stop: …\" in your own chat log when the next map is set. Not while you're still inside a map.");
         changed |= Check("Show LootKitty notices in my chat log", () => settings.ChatNotifications, v => settings.ChatNotifications = v,
             "Only you see these. LootKitty never posts to party chat.");
+        if (settings.ChatNotifications)
+        {
+            ImGui.Indent();
+            changed |= Check("Arrivals: waiting for the other kitties, everyone's here", () => settings.ArrivalNotices, v => settings.ArrivalNotices = v,
+                "Once per destination, when you reach the treasure first and when the last kitty arrives.");
+            changed |= Check("Loot summary after each map", () => settings.LootNotices, v => settings.LootNotices = v,
+                "\"Loot recorded: 3,430 gil, 4 items from …\", a little after the map is marked done. Needs loot tracking.");
+            ImGui.Unindent();
+            Theme.Hint("At most one notice every two seconds; repeats are dropped.");
+        }
+
+        ImGui.Separator();
+        Theme.Heading("Overlay");
+        if (Check("Show the compact overlay", () => settings.ShowOverlay, v => settings.ShowOverlay = v,
+            "A small window with what matters right now: where to go and the teleport button, the treasure, the door vote, or the rewards. Also /lk overlay."))
+            showOverlay(settings.ShowOverlay);
+        changed |= Check("Lock its position and size", () => settings.OverlayLocked, v => settings.OverlayLocked = v, null);
+        var opacity = settings.OverlayOpacity;
+        ImGui.SetNextItemWidth(160);
+        if (ImGui.SliderFloat("Background opacity", ref opacity, 0.2f, 1f, "%.2f"))
+        {
+            settings.OverlayOpacity = opacity;
+            changed = true;
+        }
+        changed |= Check("Hide it without a session", () => settings.OverlayHideWithoutSession, v => settings.OverlayHideWithoutSession = v, null);
+        changed |= Check("Hide it in cutscenes", () => settings.OverlayHideInCutscenes, v => settings.OverlayHideInCutscenes = v, null);
+        changed |= Check("Hide it in combat", () => settings.OverlayHideInCombat, v => settings.OverlayHideInCombat = v, "Also at the treasure coffer fight.");
+        changed |= Check("Hide it in other duties", () => settings.OverlayHideInOtherDuties, v => settings.OverlayHideInOtherDuties = v,
+            "Duties that aren't treasure content, e.g. a roulette between maps.");
 
         ImGui.Separator();
         Theme.Heading("Interface");

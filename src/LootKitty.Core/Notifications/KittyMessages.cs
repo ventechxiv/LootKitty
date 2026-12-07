@@ -63,3 +63,87 @@ public sealed class NoticeRateLimiter(TimeProvider clock, TimeSpan cooldown)
         return true;
     }
 }
+
+/// <summary>
+/// All of LootKitty's chat notices go through one queue: a repeated key waits out its cooldown, at most one notice
+/// shows per <c>spacing</c>, and when too many pile up (e.g. after a loading screen) the oldest are dropped.
+/// </summary>
+public sealed class NoticeQueue(TimeProvider clock, TimeSpan spacing, int maxQueued = 4)
+{
+    public static readonly TimeSpan DefaultCooldown = TimeSpan.FromSeconds(30);
+
+    private readonly Dictionary<string, DateTimeOffset> lastByKey = new(StringComparer.Ordinal);
+    private readonly Queue<string> waiting = new();
+    private DateTimeOffset lastShown = DateTimeOffset.MinValue;
+
+    public int Waiting => waiting.Count;
+
+    /// <returns>False when the same key was shown within its cooldown (nothing queued).</returns>
+    public bool Enqueue(string key, string text, TimeSpan? cooldown = null)
+    {
+        var now = clock.GetUtcNow();
+        if (lastByKey.TryGetValue(key, out var t) && now - t < (cooldown ?? DefaultCooldown)) return false;
+        lastByKey[key] = now;
+        waiting.Enqueue(text);
+        while (waiting.Count > maxQueued) waiting.Dequeue();
+        return true;
+    }
+
+    /// <summary>The next notice to show now, if spacing allows.</summary>
+    public string? Next()
+    {
+        var now = clock.GetUtcNow();
+        if (waiting.Count == 0 || now - lastShown < spacing) return null;
+        lastShown = now;
+        return waiting.Dequeue();
+    }
+}
+
+public static class TrainMessages
+{
+    public static string WaitingForKitties(bool playful, int here, int total) => playful
+        ? $"The treasure train is waiting for the remaining kitties ({here}/{total} at the treasure)."
+        : $"Waiting for the party: {here}/{total} at the treasure.";
+
+    public static string AllAboard(bool playful, int total) => playful
+        ? $"All {total} kitties are at the treasure. Paws on the coffer!"
+        : $"Everyone ({total}) is at the treasure.";
+
+    public static string LootSummary(bool playful, string mapLabel, long gil, int items, long estimated) =>
+        (playful ? "Loot for the kitty: " : "Loot recorded: ")
+        + string.Join(", ", new[]
+        {
+            gil > 0 ? $"{gil.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} gil" : null,
+            items > 0 ? $"{items} item{(items == 1 ? "" : "s")}" + (estimated > 0 ? $" (~{estimated.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} gil)" : "") : null,
+        }.Where(x => x is not null))
+        + $" from {mapLabel}.";
+}
+
+/// <summary>
+/// "Waiting for the remaining kitties" and "everyone's here", each at most once per destination: the first when you
+/// reach the treasure before the others, the second when the last kitty arrives (only if someone had to wait).
+/// </summary>
+public sealed class ArrivalNotices
+{
+    private int revision = -1;
+    private bool waitingSaid, allSaid;
+
+    public string? Check(int destinationRevision, bool meAtTreasure, int atTreasure, int total, bool playful)
+    {
+        if (destinationRevision != revision)
+        {
+            revision = destinationRevision;
+            waitingSaid = allSaid = false;
+        }
+        if (total < 2 || !meAtTreasure) return null;
+        if (atTreasure >= total)
+        {
+            if (allSaid || !waitingSaid) return null;
+            allSaid = true;
+            return TrainMessages.AllAboard(playful, total);
+        }
+        if (waitingSaid) return null;
+        waitingSaid = true;
+        return TrainMessages.WaitingForKitties(playful, atTreasure, total);
+    }
+}

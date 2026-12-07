@@ -30,6 +30,8 @@ public sealed class Plugin : IDalamudPlugin
     private readonly LostKittyService lostKitty;
     private readonly DungeonService dungeon;
     private readonly EconomyService economy;
+    private readonly OverlayWindow overlay;
+    private readonly Notifier notices;
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IChatGui chat, IDataManager data, IClientState clientState,
         IPlayerState playerState, IPartyList party, IAetheryteList aetherytes, IObjectTable objects, ICondition condition, IFramework framework, IGameInventory inventory, IPluginLog log)
@@ -59,17 +61,20 @@ public sealed class Plugin : IDalamudPlugin
         partySessions = new PartySessionService(framework, party, playerState, data, sessions, settings, debugLog);
         probe = new CapabilityProbe(catalog, clientState, playerState, party, aetherytes, objects, condition, debugLog, log, Path.Combine(config, "probe-log.txt"));
 
-        detection = new MapDetectionService(framework, clientState, condition, chat, sessions, catalog, settings, debugLog);
+        notices = new Notifier(chat, framework, settings, debugLog);
+        detection = new MapDetectionService(framework, clientState, condition, notices, sessions, catalog, settings, debugLog);
         var (aetheryteData, zoneFallback) = LuminaAetheryteSource.Load(data, catalog, log);
         debugLog.Add(DebugCategory.Capability, $"Aetherytes: {aetheryteData.Count} with positions, {zoneFallback.Count} zone fallbacks");
-        express = new KittyExpressService(sessions, catalog, aetheryteData, zoneFallback, settings, SaveSettings, framework, clientState, condition, aetherytes, party, chat, debugLog);
-        lostKitty = new LostKittyService(sessions, express, settings, framework, clientState, objects, condition, party, chat, data, debugLog);
-        dungeon = new DungeonService(sessions, settings, framework, clientState, chat, data, debugLog);
-        economy = new EconomyService(sessions, settings, dungeon, express, inventory, framework, clientState, playerState, objects, data, debugLog);
-        mainWindow = new MainWindow(sessions, catalog, repository, settings, SaveSettings, party, detection, express, partySessions, lostKitty, dungeon, economy);
+        express = new KittyExpressService(sessions, catalog, aetheryteData, zoneFallback, settings, SaveSettings, framework, clientState, condition, aetherytes, party, notices, debugLog);
+        lostKitty = new LostKittyService(sessions, express, settings, framework, clientState, objects, condition, party, notices, data, debugLog);
+        dungeon = new DungeonService(sessions, settings, framework, clientState, chat, notices, data, debugLog);
+        economy = new EconomyService(sessions, settings, dungeon, express, inventory, framework, clientState, playerState, objects, data, notices, debugLog);
+        mainWindow = new MainWindow(sessions, catalog, repository, settings, SaveSettings, party, detection, express, partySessions, lostKitty, dungeon, economy, ShowOverlay);
+        overlay = new OverlayWindow(sessions, settings, SaveSettings, express, lostKitty, dungeon, economy, condition, tab => mainWindow.Open(tab));
         debugWindow = new DebugWindow(sessions, debugLog, probe, catalog) { IsOpen = settings.ShowDebugWindowOnStart };
         windows.AddWindow(mainWindow);
         windows.AddWindow(debugWindow);
+        windows.AddWindow(overlay);
         windows.AddWindow(new MultiplayerNoticeWindow(partySessions, SaveSettings));
         pi.UiBuilder.Draw += windows.Draw;
         pi.UiBuilder.OpenMainUi += ToggleMain;
@@ -78,7 +83,7 @@ public sealed class Plugin : IDalamudPlugin
 
         commands.AddHandler(LongCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Open LootKitty. Also: express · lost · queue · vote · profit · ranks · flag · recap · debug · probe",
+            HelpMessage = "Open LootKitty. Also: express · lost · queue · vote · profit · ranks · overlay · flag · recap · debug · probe",
         });
         commands.AddHandler(ShortCommand, new CommandInfo(OnCommand) { HelpMessage = "Short for /lootkitty." });
     }
@@ -99,9 +104,17 @@ public sealed class Plugin : IDalamudPlugin
         express.Dispose();
         partySessions.Dispose();
         sessions.Dispose();
+        notices.Dispose();
     }
 
     private void ToggleMain() => mainWindow.Toggle();
+
+    private void ShowOverlay(bool show)
+    {
+        overlay.IsOpen = show;
+        settings.ShowOverlay = show;
+        SaveSettings();
+    }
 
     private void OpenSettings() => mainWindow.Open(MainTab.Settings);
 
@@ -163,6 +176,9 @@ public sealed class Plugin : IDalamudPlugin
                 // The running session's recap (with its copy button) is on the Profit Tracker; finished ones are in history.
                 mainWindow.Open(sessions.Engine is { IsActive: true } ? MainTab.Profit : MainTab.History);
                 break;
+            case "overlay":
+                ShowOverlay(!overlay.IsOpen);
+                break;
             case "flag":
                 PlaceFlagCommand();
                 break;
@@ -174,7 +190,7 @@ public sealed class Plugin : IDalamudPlugin
                 probe.Run();
                 break;
             default:
-                chat.Print("[LootKitty] /lk opens the window. Also: express · lost · queue · vote · profit · ranks · flag · recap · debug · probe");
+                chat.Print("[LootKitty] /lk opens the window. Also: express · lost · queue · vote · profit · ranks · overlay · flag · recap · debug · probe");
                 break;
         }
     }

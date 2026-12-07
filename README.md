@@ -2,7 +2,7 @@
 
 *Find treasure. Make gil. Blame the kitty.*
 
-A Dalamud plugin for treasure map nights with your party. **Testing build (0.4.0.0)**: expect rough edges, and please
+A Dalamud plugin for treasure map nights with your party. **Testing build (0.5.0.0)**: expect rough edges, and please
 report what you find.
 
 ## Install (testers)
@@ -39,8 +39,14 @@ If you loaded a test zip as a dev plugin before, remove it first (`/xlsettings` 
   sessions on your PC; no public board.
 - **Recap.** A map-night summary ready to paste into Discord, from the Profit Tracker or any session in history.
 - Session history, debug window (`/lk debug`).
+- **Compact overlay** (`/lk overlay`). One small window that shows what matters right now: where to go and the
+  teleport button, the treasure, the door vote (vote right there), or the rewards of the map you just finished. Lockable,
+  see-through, hides in cutscenes and other duties.
+- **Chat notices** in your own chat log only: next stop, arrivals, door votes, loot per map. Never more than one every
+  two seconds; each kind can be turned off.
 
-Not built yet (Phase 7): compact overlay and final polish.
+Settings → Privacy shows what is shared right now, with one button to stop sharing everything and one to delete your
+session history.
 
 LootKitty never moves, fights, digs, opens doors or rolls loot for you.
 

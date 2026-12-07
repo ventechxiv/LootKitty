@@ -169,3 +169,18 @@ public sealed class PriceBook(TimeProvider clock)
         _ => "My own prices only",
     };
 }
+
+/// <summary>How long to wait before asking a price service again after it failed: doubling from 3 s up to 5 min, or
+/// what the service asked for (HTTP Retry-After) if that is longer.</summary>
+public static class RetryDelay
+{
+    public static readonly TimeSpan First = TimeSpan.FromSeconds(3);
+    public static readonly TimeSpan Max = TimeSpan.FromMinutes(5);
+
+    public static TimeSpan After(int failures, TimeSpan? retryAfter = null)
+    {
+        var doubled = failures <= 0 ? First : TimeSpan.FromSeconds(Math.Min(Max.TotalSeconds, First.TotalSeconds * Math.Pow(2, Math.Min(failures, 20))));
+        var wanted = retryAfter is { } r && r > doubled ? r : doubled;
+        return wanted > Max ? Max : wanted;
+    }
+}

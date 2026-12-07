@@ -69,6 +69,19 @@ public sealed class SessionRepository
         return list.OrderByDescending(s => s.StartedUtc).ToList();
     }
 
+    /// <summary>Deletes every finished session on this PC (not the one running). Returns how many were deleted.</summary>
+    public int DeleteHistory()
+    {
+        if (!Directory.Exists(historyDir)) return 0;
+        var n = 0;
+        foreach (var file in Directory.EnumerateFiles(historyDir, "*.json").ToList())
+        {
+            File.Delete(file);
+            n++;
+        }
+        return n;
+    }
+
     public SessionData? LoadHistory(string filePath) =>
         JsonFileStore.Load<SessionData?>(filePath, SessionData.CurrentSchema, Migrations, () => null).Value;
 }
