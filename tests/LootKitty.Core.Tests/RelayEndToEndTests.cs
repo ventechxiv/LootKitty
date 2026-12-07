@@ -146,6 +146,16 @@ public class RelayEndToEndTests
         Assert.True(host.Actions.RecordLostKittyIncident(new LostKitty.LostKittyIncident("Zoey@Lamia", "Zoey", LostKitty.IncidentKind.WrongZone, 1, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(200))).Ok);
         await WaitUntil(clients, () => clients.All(c => c.Session.Data.LostKittyIncidents.Count == 1), "incident everywhere");
 
+        // Door Democracy: everyone votes, the host records the door.
+        var vote = Guid.NewGuid();
+        Assert.True(host.Actions.OpenDecision(vote, 1, Dungeon.Voting.TwoDoors, Dungeon.VotingMode.Majority, 60).Ok);
+        await WaitUntil(clients, () => clients.All(c => c.Session.Data.Decisions.Count == 1), "vote open everywhere");
+        for (var i = 0; i < clients.Count; i++) Assert.True(clients[i].Actions.CastVote(vote, i < 5 ? 1 : 0).Ok);
+        await WaitUntil(clients, () => clients.All(c => c.Session.Data.Decisions[0].Votes.Count == 8), "all votes everywhere");
+        Assert.True(host.Actions.RecordOutcome(vote, 1, Dungeon.DecisionResult.Success, "Zoey@Lamia", false).Ok);
+        await WaitUntil(clients, () => clients.All(c => c.Session.Data.Decisions[0].Result == Dungeon.DecisionResult.Success), "door recorded everywhere");
+        Assert.All(clients, c => Assert.Equal(1, Dungeon.Voting.Tally(c.Session.Data.Decisions[0], DateTimeOffset.UtcNow).Winner));
+
         Assert.True(host.Actions.End().Ok);
         await WaitUntil(clients, () => clients.All(c => c.Session.Data.State == SessionState.SessionCompleted), "session ended everywhere");
         await RelayApi.UnregisterPartyAsync(Http, baseUri, partyInfo.Key, created.Code, host.Session.Info.Token!, ct);

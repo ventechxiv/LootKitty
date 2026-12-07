@@ -53,16 +53,25 @@
       { "name": "host records a lost kitty", "actor": "m1", "op": "lostkitty.incident", "args": { "key": "Zoey@Lamia", "name": "Zoey", "kind": "WrongZone", "revision": 3, "delaySeconds": 200 }, "expect": "ok" },
       { "name": "member records a lost kitty", "actor": "m2", "op": "lostkitty.incident", "args": { "key": "Lily@Faerie", "name": "Lily", "kind": "WrongZone", "revision": 3, "delaySeconds": 200 }, "expect": "forbidden" },
       { "name": "unknown incident kind", "actor": "m1", "op": "lostkitty.incident", "args": { "key": "Zoey@Lamia", "name": "Zoey", "kind": "Teleported", "revision": 3, "delaySeconds": 200 }, "expect": "invalid" },
-      { "name": "incident with negative revision", "actor": "m1", "op": "lostkitty.incident", "args": { "key": "Zoey@Lamia", "name": "Zoey", "kind": "Reunion", "revision": -1, "delaySeconds": 200 }, "expect": "invalid" }
+      { "name": "incident with negative revision", "actor": "m1", "op": "lostkitty.incident", "args": { "key": "Zoey@Lamia", "name": "Zoey", "kind": "Reunion", "revision": -1, "delaySeconds": 200 }, "expect": "invalid" },
+      { "name": "host opens a door vote", "actor": "m1", "op": "decision.open", "args": { "id": "33333333-3333-3333-3333-333333333333", "floor": 1, "choices": ["Left", "Right"], "mode": "Majority", "seconds": 30 }, "expect": "ok" },
+      { "name": "member opens a door vote", "actor": "m2", "op": "decision.open", "args": { "id": "33333333-3333-3333-3333-333333333333", "floor": 1, "choices": ["Left", "Right"], "mode": "Majority", "seconds": 30 }, "expect": "forbidden" },
+      { "name": "member votes", "actor": "m3", "op": "vote.cast", "args": { "id": "33333333-3333-3333-3333-333333333333", "choice": 1 }, "expect": "ok" },
+      { "name": "vote for a choice that can't exist", "actor": "m3", "op": "vote.cast", "args": { "id": "33333333-3333-3333-3333-333333333333", "choice": 9 }, "expect": "invalid" },
+      { "name": "member closes the vote", "actor": "m2", "op": "decision.close", "args": { "id": "33333333-3333-3333-3333-333333333333" }, "expect": "forbidden" },
+      { "name": "host records the door", "actor": "m1", "op": "decision.outcome", "args": { "id": "33333333-3333-3333-3333-333333333333", "actualChoice": 1, "result": "Success", "selector": "Zoey@Lamia", "finalChamber": false }, "expect": "ok" },
+      { "name": "member records the door", "actor": "m2", "op": "decision.outcome", "args": { "id": "33333333-3333-3333-3333-333333333333", "actualChoice": 1, "result": "Failure", "selector": null, "finalChamber": false }, "expect": "forbidden" }
     ]
   },
   "status": [
     { "name": "full report", "input": { "territory": 1191, "instance": 2, "distance": "Near", "flags": ["Teleporting", "Casting"], "tracked": true, "stats": false },
-      "expect": { "territory": 1191, "instance": 2, "distance": "Near", "flags": ["Teleporting", "Casting"], "tracked": true, "stats": false } },
+      "expect": { "territory": 1191, "instance": 2, "distance": "Near", "flags": ["Teleporting", "Casting"], "tracked": true, "stats": false, "ranked": true } },
     { "name": "zone not shared, defaults filled in", "input": { "territory": null, "instance": null, "flags": [] },
-      "expect": { "territory": null, "instance": null, "distance": "Unknown", "flags": [], "tracked": true, "stats": true } },
+      "expect": { "territory": null, "instance": null, "distance": "Unknown", "flags": [], "tracked": true, "stats": true, "ranked": true } },
+    { "name": "left out of rankings", "input": { "territory": 129, "instance": 0, "flags": [], "ranked": false },
+      "expect": { "territory": 129, "instance": 0, "distance": "Unknown", "flags": [], "tracked": true, "stats": true, "ranked": false } },
     { "name": "unknown flags, distance and fields dropped", "input": { "territory": 129, "instance": 0, "distance": "Orbit", "flags": ["Loading", "Dancing"], "position": [1, 2, 3] },
-      "expect": { "territory": 129, "instance": 0, "distance": "Unknown", "flags": ["Loading"], "tracked": true, "stats": true } }
+      "expect": { "territory": 129, "instance": 0, "distance": "Unknown", "flags": ["Loading"], "tracked": true, "stats": true, "ranked": true } }
   ],
   "apply": [
     {

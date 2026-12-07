@@ -1,4 +1,5 @@
 using System.Numerics;
+using LootKitty.Core.Dungeon;
 using LootKitty.Core.LostKitty;
 using LootKitty.Core.Notifications;
 using LootKitty.Core.Persistence;
@@ -39,6 +40,7 @@ internal sealed class MainWindow : Window
     private readonly KittyExpressPanel express;
     private readonly PartySessionService partySessions;
     private readonly LostKittyService lostKitty;
+    private readonly DoorDemocracyPanel doors;
     private string lostKittyMessage = "";
     private int? dragIndex;
     private bool typeCoordinates;
@@ -58,7 +60,7 @@ internal sealed class MainWindow : Window
     private string manualWorld = "";
     private IReadOnlyList<SessionSummary>? history;
 
-    public MainWindow(SessionController sessions, TreasureCatalog catalog, SessionRepository repository, LootKittySettings settings, Action saveSettings, IPartyList party, MapDetectionService detection, KittyExpressService expressService, PartySessionService partySessions, LostKittyService lostKitty)
+    public MainWindow(SessionController sessions, TreasureCatalog catalog, SessionRepository repository, LootKittySettings settings, Action saveSettings, IPartyList party, MapDetectionService detection, KittyExpressService expressService, PartySessionService partySessions, LostKittyService lostKitty, DungeonService dungeon)
         : base("LootKitty###LootKittyMain")
     {
         this.sessions = sessions;
@@ -70,6 +72,7 @@ internal sealed class MainWindow : Window
         this.detection = detection;
         this.partySessions = partySessions;
         this.lostKitty = lostKitty;
+        doors = new DoorDemocracyPanel(sessions, dungeon, settings, saveSettings);
         express = new KittyExpressPanel(sessions, expressService, lostKitty, () => Open(MainTab.Party));
         SizeConstraints = new WindowSizeConstraints { MinimumSize = new Vector2(520, 420), MaximumSize = new Vector2(1600, 1400) };
         Size = new Vector2(640, 620);
@@ -102,7 +105,7 @@ internal sealed class MainWindow : Window
         Tab(MainTab.MapQueue, "Map Queue", DrawQueue);
         Tab(MainTab.KittyExpress, "Kitty Express", () => express.Draw(compact: false));
         Tab(MainTab.Party, "Party / Lost Kitty", DrawParty);
-        Tab(MainTab.DoorDemocracy, "Door Democracy", () => Theme.NotBuilt("Phase 5", "Synchronised door voting with timers and voting modes. You still open the door yourself."));
+        Tab(MainTab.DoorDemocracy, "Door Democracy", doors.Draw);
         Tab(MainTab.Profit, "Profit Tracker", () => Theme.NotBuilt("Phase 6", "Loot received, Universalis prices, map and teleport costs, profit per map and per hour."));
         Tab(MainTab.Leaderboards, "Leaderboards", () => Theme.NotBuilt("Phase 6", "Session and all-time boards with sample sizes. Private to your group; no public board."));
         Tab(MainTab.History, "Session History", DrawHistory);
@@ -185,6 +188,21 @@ internal sealed class MainWindow : Window
         Stat("Players", $"{d.Participants.Count}/8");
         Stat("Destination revision", $"{d.DestinationRevision}");
         ImGui.Columns(1);
+        var awards = LuckStats.Awards(LuckStats.Lines(d), DoorDemocracyPanel.ExcludedKeys(sessions, settings), settings.TeasingTitles);
+        foreach (var a in awards.Take(2))
+        {
+            ImGui.TextColored(Theme.Pink, a.Title + ":");
+            ImGui.SameLine();
+            ImGui.TextUnformatted(a.Name);
+            ImGui.SameLine();
+        }
+        if (awards.Count > 0) ImGui.NewLine();
+        if (engine.ActiveDecision is { } vote && !vote.IsClosed(DateTimeOffset.UtcNow))
+        {
+            ImGui.TextColored(Theme.Gold, $"Door vote open: chamber {vote.Floor}.");
+            ImGui.SameLine();
+            if (ImGui.SmallButton("Vote")) Open(MainTab.DoorDemocracy);
+        }
         ImGui.Separator();
 
         Theme.Heading("Kitty Express");
@@ -240,7 +258,7 @@ internal sealed class MainWindow : Window
             ImGui.SameLine();
             if (ImGui.SmallButton("Help me get there")) Open(MainTab.Party);
         }
-        Theme.NotBuilt("Phases 5–6", "Estimated profit, Lucky/Unlucky Kitty.");
+        Theme.NotBuilt("Phase 6", "Estimated profit, loot tracking.");
     }
 
     // ---- Multiplayer ---------------------------------------------------------------------------------------------
@@ -607,14 +625,11 @@ internal sealed class MainWindow : Window
         Theme.Hint("Party order decides turns in the Round robin and Owner priority queue modes.");
 
         ImGui.Spacing();
-        if (party.Length > 0 && ImGui.Button("Add everyone in my party"))
+        // Same-world and cross-world parties alike (PartySessionService reads both).
+        if (partySessions.Party is { } partyNow && ImGui.Button("Add everyone in my party"))
         {
-            for (var i = 0; i < party.Length; i++)
+            foreach (var (name, world) in partyNow.Members)
             {
-                var m = party[i];
-                if (m is null) continue;
-                var name = m.Name.TextValue;
-                var world = m.World.ValueNullable?.Name.ExtractText() ?? "";
                 if (engine.Data.Participants.Any(p => p.Name == name && (p.World == world || p.IsLocalPlayer))) continue;
                 sessions.Show(sessions.Actions!.AddParticipant(name, world));
             }
@@ -791,6 +806,12 @@ internal sealed class MainWindow : Window
         changed |= Check("Playful messages", () => settings.PlayfulMessages, v => settings.PlayfulMessages = v, "Off = plain, neutral notifications.");
         changed |= Check("Teasing titles (Unlucky Kitty, Door Disaster…)", () => settings.TeasingTitles, v => settings.TeasingTitles = v, null);
         changed |= Check("Lost Kitty", () => settings.LostKittyEnabled, v => settings.LostKittyEnabled = v, null);
+
+        ImGui.Separator();
+        Theme.Heading("Door Democracy");
+        changed |= Check("Record treasure dungeon progress automatically", () => settings.AutoDetectDungeon, v => settings.AutoDetectDungeon = v,
+            "Host: uses the game's messages (portal appeared, who touched the gate, whether it opened). Nothing is clicked.");
+        changed |= Check("Announce door votes in my chat log", () => settings.VoteNotices, v => settings.VoteNotices = v, "Local only; never party chat.");
 
         ImGui.Separator();
         Theme.Heading("Maps");

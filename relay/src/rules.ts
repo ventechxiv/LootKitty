@@ -26,7 +26,11 @@ export const MAX_PLAYERS = 8;
 export const CLIENT_OPS = new Set([
   "session.import", "session.end", "map.add", "map.remove", "map.move", "map.status", "map.location", "queue.mode",
   "queue.advance", "state.set", "participant.add", "participant.remove", "participant.move", "host.transfer", "member.leave", "lostkitty.incident",
+  "decision.open", "vote.cast", "decision.close", "decision.cancel", "decision.outcome",
 ]);
+
+export const VOTING_MODES = ["Majority", "Anonymous", "MapOwnerDecides", "RandomTieBreaker", "HostDecides", "RotatingCaptain"];
+export const DECISION_RESULTS = ["Success", "Failure"];
 
 export const INCIDENT_KINDS = ["WrongZone", "WrongInstance", "Reunion"];
 
@@ -83,6 +87,31 @@ export function check(room: RoomView, actor: string, op: string, args: Record<st
     case "host.transfer":
       if (!host) return "forbidden";
       return activeMembers(room).some((m) => m.memberId === args.memberId) ? null : "invalid";
+    case "decision.open": {
+      if (!host) return "forbidden";
+      const choices = args.choices;
+      const ok = GUID.test(str(args.id) ?? "") && Number.isInteger(args.floor) && (args.floor as number) >= 1 && (args.floor as number) <= 20
+        && Array.isArray(choices) && choices.length >= 2 && choices.length <= 6
+        && choices.every((c) => typeof c === "string" && c.trim().length > 0 && c.length <= 24)
+        && VOTING_MODES.includes(str(args.mode) ?? "")
+        && Number.isInteger(args.seconds) && (args.seconds as number) >= 0 && (args.seconds as number) <= 300;
+      return ok ? null : "invalid";
+    }
+    case "vote.cast":
+      return GUID.test(str(args.id) ?? "") && Number.isInteger(args.choice) && (args.choice as number) >= 0 && (args.choice as number) < 6 ? null : "invalid";
+    case "decision.close":
+    case "decision.cancel":
+      if (!host) return "forbidden";
+      return GUID.test(str(args.id) ?? "") ? null : "invalid";
+    case "decision.outcome": {
+      if (!host) return "forbidden";
+      const choice = args.actualChoice;
+      const ok = GUID.test(str(args.id) ?? "") && DECISION_RESULTS.includes(str(args.result) ?? "")
+        && (choice === null || choice === undefined || (Number.isInteger(choice) && (choice as number) >= 0 && (choice as number) < 6))
+        && (args.selector === null || args.selector === undefined || (typeof args.selector === "string" && args.selector.length <= 80))
+        && (args.finalChamber === undefined || typeof args.finalChamber === "boolean");
+      return ok ? null : "invalid";
+    }
     case "lostkitty.incident": {
       if (!host) return "forbidden";
       const key = str(args.key), name = str(args.name);
@@ -127,6 +156,7 @@ export interface TravelStatus {
   flags: string[];
   tracked: boolean;
   stats: boolean;
+  ranked: boolean;
 }
 
 /** The status as the relay passes it on: only known fields and values, so nothing else can ride along. Null if malformed. */
@@ -139,5 +169,5 @@ export function cleanStatus(v: unknown): TravelStatus | null {
   if (territory === undefined || instance === undefined) return null;
   const distance = typeof s.distance === "string" && DISTANCES.includes(s.distance) ? s.distance : "Unknown";
   const flags = Array.isArray(s.flags) ? STATUS_FLAGS.filter((f) => (s.flags as unknown[]).includes(f)) : [];
-  return { territory, instance, distance, flags, tracked: s.tracked !== false, stats: s.stats !== false };
+  return { territory, instance, distance, flags, tracked: s.tracked !== false, stats: s.stats !== false, ranked: s.ranked !== false };
 }

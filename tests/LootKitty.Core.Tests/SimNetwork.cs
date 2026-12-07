@@ -78,6 +78,7 @@ internal static class SyncFingerprint
         d.SessionId, d.Name, d.StartedUtc, d.State, d.Mode, d.CurrentEntryId, d.DestinationRevision, d.HostMemberId, d.Imported, d.EndedUtc,
         Participants = d.Participants.Select(p => new { p.Key, p.MemberId, p.HasPlugin, p.JoinedUtc }),
         d.LostKittyIncidents,
+        d.Decisions,
         Queue = d.Queue.Select(e => new { e.Id, e.Owner, e.RankId, e.MapType, e.Location, e.Status, e.Portal, e.AddedUtc, e.StartedUtc, e.CompletedUtc }),
     }, ProtocolJson.Options);
 }

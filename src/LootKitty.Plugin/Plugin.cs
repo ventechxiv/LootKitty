@@ -28,6 +28,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly SessionController sessions;
     private readonly PartySessionService partySessions;
     private readonly LostKittyService lostKitty;
+    private readonly DungeonService dungeon;
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IChatGui chat, IDataManager data, IClientState clientState,
         IPlayerState playerState, IPartyList party, IAetheryteList aetherytes, IObjectTable objects, ICondition condition, IFramework framework, IPluginLog log)
@@ -54,7 +55,7 @@ public sealed class Plugin : IDalamudPlugin
         var repository = new SessionRepository(config);
         var sessions = new SessionController(repository, playerState, framework, settings, log, debugLog);
         this.sessions = sessions;
-        partySessions = new PartySessionService(framework, party, playerState, sessions, settings, debugLog);
+        partySessions = new PartySessionService(framework, party, playerState, data, sessions, settings, debugLog);
         probe = new CapabilityProbe(catalog, clientState, playerState, party, aetherytes, objects, condition, debugLog, log, Path.Combine(config, "probe-log.txt"));
 
         detection = new MapDetectionService(framework, clientState, condition, chat, sessions, catalog, settings, debugLog);
@@ -62,7 +63,8 @@ public sealed class Plugin : IDalamudPlugin
         debugLog.Add(DebugCategory.Capability, $"Aetherytes: {aetheryteData.Count} with positions, {zoneFallback.Count} zone fallbacks");
         express = new KittyExpressService(sessions, catalog, aetheryteData, zoneFallback, settings, SaveSettings, framework, clientState, condition, aetherytes, party, chat, debugLog);
         lostKitty = new LostKittyService(sessions, express, settings, framework, clientState, objects, condition, party, chat, data, debugLog);
-        mainWindow = new MainWindow(sessions, catalog, repository, settings, SaveSettings, party, detection, express, partySessions, lostKitty);
+        dungeon = new DungeonService(sessions, settings, framework, clientState, chat, data, debugLog);
+        mainWindow = new MainWindow(sessions, catalog, repository, settings, SaveSettings, party, detection, express, partySessions, lostKitty, dungeon);
         debugWindow = new DebugWindow(sessions, debugLog, probe, catalog) { IsOpen = settings.ShowDebugWindowOnStart };
         windows.AddWindow(mainWindow);
         windows.AddWindow(debugWindow);
@@ -89,6 +91,7 @@ public sealed class Plugin : IDalamudPlugin
         pi.UiBuilder.OpenConfigUi -= OpenSettings;
         windows.RemoveAllWindows();
         detection.Dispose();
+        dungeon.Dispose();
         lostKitty.Dispose();
         express.Dispose();
         partySessions.Dispose();

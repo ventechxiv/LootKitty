@@ -2,7 +2,7 @@
 
 *Find treasure. Make gil. Blame the kitty.*
 
-A Dalamud plugin for treasure map nights with your party. **Testing build (0.2.0.0)**: expect rough edges, and please
+A Dalamud plugin for treasure map nights with your party. **Testing build (0.3.0.0)**: expect rough edges, and please
 report what you find.
 
 ## Install (testers)
@@ -26,9 +26,12 @@ If you loaded a test zip as a dev plugin before, remove it first (`/xlsettings` 
 - **Lost Kitty.** Who is at the treasure, who is on the way and who took a wrong turn (wrong zone or instance), with
   generous grace periods so nobody is "lost" while loading, teleporting or fighting. The host can send a reminder; a
   lost kitty gets the Kitty Express buttons to catch up. Lost Kitty of the Night.
+- **Door Democracy.** Vote on treasure dungeon doors with a shared timer and six voting modes; you still open the door
+  yourself. Doors, portals and who opened what are recorded (from the game's own messages where possible), with Lucky
+  and Unlucky Kitty awards. Just for fun: nobody can change the odds.
 - Session history, debug window (`/lk debug`).
 
-Not built yet (later versions): Door Democracy, loot and profit tracking, leaderboards, recap.
+Not built yet (later versions): loot and profit tracking, leaderboards, recap.
 
 LootKitty never moves, fights, digs, opens doors or rolls loot for you.
 
@@ -46,7 +49,7 @@ Cloudflare Worker (`relay/`); the protocol is in `docs/protocol.md`.
 See `docs/PROGRESS.md` ("In-game checks"). Most useful right now:
 1. In a party, one player starts a session; the others should join by themselves within about 20 seconds.
 2. Everyone's deciphered map should show up in everyone's queue.
-3. Cross-world parties: does the automatic join work? (Not verified yet.)
+3. Cross-world parties: the automatic join should now work (fixed after a report); please confirm.
 4. Lost Kitty: one player waits in another zone for 3+ minutes; both should see "Wrong zone", and reaching the zone
    shows "Lost kitty reunited".
 

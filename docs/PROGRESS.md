@@ -167,7 +167,7 @@ Owner's request: in a party, starting a session should just be multiplayer, with
 - A map already held when a session was started in a party wasn't added: it went into the short-lived local session, the shared session was copied before that, and detection thought it had already handled it (same session id). Now the shared copy is taken when the relay answers, and detection resets per session object.
 
 ### Known limitations
-- Cross-world parties: the Dalamud party list may be empty for them, so the automatic part may not trigger; the code still works. Needs an in-game check.
+- Cross-world parties: the Dalamud party list is empty for them (confirmed 2026-12-06); fixed by reading the cross-realm party (see "Fixed: cross-world parties" below).
 - If two players in the party press Start at the same moment, two sessions can exist; the second can't register for the party (its Dashboard says so).
 - A player who leaves a party session (or says "Not now") is not pulled back into that same session automatically.
 
@@ -197,5 +197,33 @@ Owner's request: in a party, starting a session should just be multiplayer, with
 - Instance comes only from LootKitty reports; players without LootKitty can't be in the "wrong instance", and their busy states aren't known (they get the plain grace period).
 - A teleport is recognised by the cast (Teleport/Return by English name in the Action sheet); other ways of travel (Aethernet, mounts, NPCs) count as loading/moving and get the normal grace period.
 
+## Phase 5 — Door Democracy, Lucky/Unlucky Kitty (built 2026-12-06; relay redeploy and in-game check pending)
+
+### Done
+- Game data verified 2026-12-06 with a read-only Lumina dump of the installed game: treasure dungeons = `ContentFinderCondition` rows of ContentType 9 "Treasure Hunt" (10 dungeons, Aquapolis to Vault Oneiron); `LogMessage` 3770 portal appeared, 6997 "[player] places a hand on the gate", 6974 "gate [left/right/middle] will not open", 6975/6976 "gate … begins to glow", 6998 "gate to the [2nd…final] chamber opens". Dalamud `IChatGui.LogMessage` gives the row id and the source player, so detection works in every client language and the door opener is credited.
+- Core `Dungeon/`: decision points with 2–6 choices, six voting modes (majority, anonymous, map owner decides, random tie breaker, host decides, rotating door captain), synchronised timer, change your vote until it closes, vote result and actual door recorded separately, luck only for the door opener (or unattributed). `LuckStats`: successes/failures, rate, streaks, final chambers, portals from owned maps; awards Lucky/Unlucky Kitty, Door Whisperer/Disaster, Portal Magnet/Repellent with minimum samples (3 doors / 3 maps), neutral titles when teasing titles are off, players who left themselves out of rankings are skipped on every screen (`ranked` in the status).
+- Protocol: `decision.open`, `vote.cast`, `decision.close`, `decision.cancel`, `decision.outcome` (logged); shared vectors; relay shape checks.
+- Plugin: `DungeonService` (host records portal → Portal decision, entering a treasure dungeon → Inside dungeon, door outcomes with opener; votes and results announced in your own chat log), Door Democracy tab (vote buttons with counts, %, who voted, timer, winner, host's outcome form, door history, luck table and awards), Dashboard shows the top awards and an open vote. Settings: automatic dungeon recording, vote notices, default mode and timer.
+- Tests: C# 215 + end-to-end with 8 clients (now with Lost Kitty and a door vote) against the new relay locally; relay 85.
+
+### To do by the owner
+- Redeploy the relay (`npx.cmd wrangler deploy` in `relay/`): door votes need it.
+
+### In-game checks
+1. Inside a treasure dungeon, host starts a vote; everyone sees it with the timer, votes, changes a vote; the result shows when the timer ends.
+2. Someone opens a door: the outcome is recorded by itself, with the opener's name. `/lk debug` → Dungeon shows the raw messages (please send a copy: the gate number's parameter index is not verified yet).
+3. A portal appears after the coffer: the map shows "Portal opened" and the state goes to Portal decision; entering it goes to Inside dungeon.
+4. Try each voting mode once; turn off teasing titles and check the awards' neutral names.
+
+### Known limitations
+- Shifting dungeons (Altars, Oubliettes, Gymnasion) use a roulette, not gates: only the vote and manual outcome apply there.
+- Players without LootKitty can't vote (the host can record their door by hand).
+- Other titles from the spec (Treasure Goblin, Gil Gremlin, Gambler Supreme…) need loot and gil tracking: Phase 6.
+
+## Fixed: cross-world parties (2026-12-06, reported by the owner)
+- Symptom: a friend from another world in the party saw nothing; the host's session stayed 1/8. Cause: in a cross-world party Dalamud's `IPartyList` is empty, so the session was never registered for the party and the friend never looked it up.
+- Fix: `PartySessionService` reads the party from FFXIVClientStructs `InfoProxyCrossRealm` when `IPartyList` is empty (fields checked by reflection on the installed assembly). "Add everyone in my party" uses the same list. Needs an in-game check with the cross-world friend.
+- Still cross-world: Lost Kitty can't read the zone of party members without LootKitty (players with LootKitty report their own).
+
 ## Pending
-- Phase 5 — Door Democracy, Lucky/Unlucky. Phase 6 — loot, Universalis, profit, leaderboards, recap. Phase 7 — overlay, notifications, polish, packaging.
+- Phase 6 — loot, Universalis, profit, leaderboards, recap. Phase 7 — overlay, notifications, polish, packaging.

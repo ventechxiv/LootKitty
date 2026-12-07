@@ -66,4 +66,9 @@ public static class Ops
     public const string MemberLeave = "member.leave";
     public const string HostChange = "host.change";
     public const string LostKittyIncident = "lostkitty.incident";
+    public const string DecisionOpen = "decision.open";
+    public const string VoteCast = "vote.cast";
+    public const string DecisionClose = "decision.close";
+    public const string DecisionCancel = "decision.cancel";
+    public const string DecisionOutcome = "decision.outcome";
 }

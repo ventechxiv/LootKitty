@@ -242,7 +242,7 @@ describe("lost kitty", () => {
     host.take(); zoey.take();
     await send(zoey, { type: "status", status: { territory: 1191, instance: 2, distance: "Near", flags: ["Teleporting", "Hacking"], position: [1, 2, 3] } });
     const [frame] = host.take("status");
-    expect(frame).toMatchObject({ memberId: "m2", status: { territory: 1191, instance: 2, distance: "Near", flags: ["Teleporting"], tracked: true, stats: true } });
+    expect(frame).toMatchObject({ memberId: "m2", status: { territory: 1191, instance: 2, distance: "Near", flags: ["Teleporting"], tracked: true, stats: true, ranked: true } });
     expect(frame.status.position).toBeUndefined();
     expect(zoey.take("status")).toEqual([]); // not echoed
 

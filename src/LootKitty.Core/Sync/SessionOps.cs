@@ -89,6 +89,19 @@ public static class SessionOps
             case Ops.LostKittyIncident:
                 return engine.RecordLostKittyIncident(Str(a, "key"), Str(a, "name"), Enum<LostKitty.IncidentKind>(a, "kind"),
                     a["revision"]!.GetValue<int>(), a["delaySeconds"]!.GetValue<double>(), actor);
+            case Ops.DecisionOpen:
+                return engine.OpenDecision(Id(a, "id"), a["floor"]!.GetValue<int>(),
+                    (a["choices"] as JsonArray ?? throw new FormatException("choices missing")).Select(c => c!.GetValue<string>()).ToList(),
+                    Enum<Dungeon.VotingMode>(a, "mode"), a["seconds"]!.GetValue<int>(), actor);
+            case Ops.VoteCast:
+                return engine.CastVote(Id(a, "id"), a["choice"]!.GetValue<int>(), actor);
+            case Ops.DecisionClose:
+                return engine.CloseDecision(Id(a, "id"), actor);
+            case Ops.DecisionCancel:
+                return engine.CancelDecision(Id(a, "id"), actor);
+            case Ops.DecisionOutcome:
+                return engine.RecordOutcome(Id(a, "id"), a["actualChoice"]?.GetValue<int>(), Enum<Dungeon.DecisionResult>(a, "result"),
+                    a["selector"]?.GetValue<string>(), a["finalChamber"]?.GetValue<bool>() ?? false, actor);
             default:
                 // A newer client's op: ignored, identically everywhere.
                 return OperationResult.Fail($"Unknown operation {e.Op}");

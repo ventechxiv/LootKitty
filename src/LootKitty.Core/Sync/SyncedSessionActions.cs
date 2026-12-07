@@ -79,6 +79,26 @@ public sealed class SyncedSessionActions(SyncSession sync) : ISessionActions
             ["delaySeconds"] = Math.Round(i.Delay.TotalSeconds),
         });
 
+    public OperationResult OpenDecision(Guid id, int floor, IReadOnlyList<string> choices, Dungeon.VotingMode mode, int seconds) =>
+        HostOnly(Ops.DecisionOpen, new JsonObject
+        {
+            ["id"] = id.ToString(), ["floor"] = floor, ["choices"] = new JsonArray(choices.Select(c => (JsonNode)c).ToArray()),
+            ["mode"] = mode.ToString(), ["seconds"] = seconds,
+        }, "start a door vote");
+
+    public OperationResult CastVote(Guid id, int choice) =>
+        sync.Send(Ops.VoteCast, new JsonObject { ["id"] = id.ToString(), ["choice"] = choice });
+
+    public OperationResult CloseDecision(Guid id) => HostOnly(Ops.DecisionClose, new JsonObject { ["id"] = id.ToString() }, "close the vote");
+
+    public OperationResult CancelDecision(Guid id) => HostOnly(Ops.DecisionCancel, new JsonObject { ["id"] = id.ToString() }, "cancel the vote");
+
+    public OperationResult RecordOutcome(Guid id, int? actualChoice, Dungeon.DecisionResult result, string? selectorKey, bool finalChamber) =>
+        HostOnly(Ops.DecisionOutcome, new JsonObject
+        {
+            ["id"] = id.ToString(), ["actualChoice"] = actualChoice, ["result"] = result.ToString(), ["selector"] = selectorKey, ["finalChamber"] = finalChamber,
+        }, "record what happened at the door");
+
     /// <summary>Host: ends the session for everyone. Others: leave it (it goes on without them).</summary>
     public OperationResult End() => sync.IsHost
         ? sync.Send(Ops.SessionEnd, [])

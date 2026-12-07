@@ -20,6 +20,11 @@ public enum SessionEventKind
     MemberLeft,
     HostChanged,
     LostKittyIncident,
+    DecisionOpened,
+    VoteCast,
+    DecisionClosed,
+    DecisionCancelled,
+    DecisionOutcome,
 }
 
 /// <summary>

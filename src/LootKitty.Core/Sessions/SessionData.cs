@@ -57,6 +57,8 @@ public sealed class SessionData
     public bool Imported { get; set; }
     /// <summary>Lost Kitty statistics: wrong turns and reunions, one per (player, destination, kind).</summary>
     public List<LostKittyRecord> LostKittyIncidents { get; set; } = [];
+    /// <summary>Door Democracy: every decision point of the session, with its votes and what actually happened.</summary>
+    public List<LootKitty.Core.Dungeon.DoorDecision> Decisions { get; set; } = [];
 
     public TimeSpan Duration(DateTimeOffset now) => (EndedUtc ?? now) - StartedUtc;
 }

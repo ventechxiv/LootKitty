@@ -34,3 +34,26 @@ describe("shared vectors: status", () => {
     it(c.name, () => expect(cleanStatus(c.input)).toEqual(c.expect));
   }
 });
+
+describe("door democracy shapes", () => {
+  const room: RoomView = {
+    hostId: "m1", imported: true, manualPlayers: [], mapOwners: new Map(),
+    members: [{ memberId: "m1", name: "Nyxxie", world: "Lamia", joinedUtc: 0, left: false }],
+  };
+  const open = { id: "33333333-3333-3333-3333-333333333333", floor: 1, choices: ["Left", "Right"], mode: "Majority", seconds: 30 };
+  it.each([
+    ["one choice", { ...open, choices: ["Left"] }],
+    ["seven choices", { ...open, choices: ["a", "b", "c", "d", "e", "f", "g"] }],
+    ["blank choice", { ...open, choices: ["Left", " "] }],
+    ["long choice", { ...open, choices: ["Left", "x".repeat(25)] }],
+    ["unknown mode", { ...open, mode: "Dictator" }],
+    ["timer too long", { ...open, seconds: 301 }],
+    ["chamber 0", { ...open, floor: 0 }],
+    ["not a guid", { ...open, id: "door" }],
+  ])("refuses decision.open with %s", (_, args) => expect(check(room, "m1", "decision.open", args)).toBe("invalid"));
+  it("accepts a door recorded without a vote (timer 0) and an unattributed outcome", () => {
+    expect(check(room, "m1", "decision.open", { ...open, seconds: 0, choices: ["Left", "Right", "Middle"] })).toBeNull();
+    expect(check(room, "m1", "decision.outcome", { id: open.id, actualChoice: null, result: "Failure", selector: null, finalChamber: false })).toBeNull();
+    expect(check(room, "m1", "decision.outcome", { id: open.id, actualChoice: 0, result: "Pending" })).toBe("invalid");
+  });
+});

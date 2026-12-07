@@ -344,6 +344,114 @@ public sealed class SessionEngine
         return OperationResult.Success();
     }
 
+    // ---- Door Democracy --------------------------------------------------------------------------------------------
+
+    /// <summary>"Name@World" of the host (multiplayer) or of the local player (local session).</summary>
+    public string? HostKey => Data.HostMemberId is { } h
+        ? Data.Participants.FirstOrDefault(p => p.MemberId == h)?.Key
+        : Data.Participants.FirstOrDefault(p => p.IsLocalPlayer)?.Key;
+
+    public Dungeon.DoorDecision? ActiveDecision => Data.Decisions.LastOrDefault(d => d.IsActive);
+
+    /// <summary>Opens a vote. One at a time; <paramref name="seconds"/> 0 records a door without a vote.</summary>
+    public OperationResult OpenDecision(Guid id, int floor, IReadOnlyList<string> choices, Dungeon.VotingMode mode, int seconds, string actor)
+    {
+        if (Data.Decisions.Any(d => d.Id == id)) return OperationResult.Fail("That vote exists already");
+        if (ActiveDecision is not null) return OperationResult.Fail("Finish or cancel the current vote first");
+        if (choices.Count is < 2 or > Dungeon.Voting.MaxChoices || choices.Any(c => string.IsNullOrWhiteSpace(c) || c.Length > 24))
+            return OperationResult.Fail("A vote needs 2 to 6 choices");
+        if (seconds is < 0 or > Dungeon.Voting.MaxSeconds || floor is < 1 or > 20) return OperationResult.Fail("Invalid timer or chamber");
+        var now = clock.GetUtcNow();
+        var current = CurrentEntry;
+        var d = new Dungeon.DoorDecision
+        {
+            Id = id, MapId = current?.Id, Floor = floor, Choices = choices.Select(c => c.Trim()).ToList(), Mode = mode,
+            OpenedUtc = now, ClosesUtc = now + TimeSpan.FromSeconds(seconds),
+            DeciderKey = mode switch
+            {
+                Dungeon.VotingMode.MapOwnerDecides => current is null ? null : Data.Participants.FirstOrDefault(p => p.Name == current.Owner)?.Key,
+                Dungeon.VotingMode.HostDecides => HostKey,
+                Dungeon.VotingMode.RotatingCaptain => NextCaptain(),
+                _ => null,
+            },
+        };
+        Data.Decisions.Add(d);
+        if (Data.State == SessionState.InsideTreasureDungeon) ApplyTransition(SessionState.DungeonDecision, $"Door vote, chamber {floor}", actor, isOverride: false);
+        Record(SessionEventKind.DecisionOpened, actor, $"{id}: chamber {floor}, {d.Choices.Count} choices, {mode}, {seconds} s");
+        return OperationResult.Success();
+    }
+
+    /// <summary>The next player in party order after the last decision's captain.</summary>
+    private string? NextCaptain()
+    {
+        if (Data.Participants.Count == 0) return null;
+        var last = Data.Decisions.LastOrDefault(d => d.Mode == Dungeon.VotingMode.RotatingCaptain && d.DeciderKey is not null)?.DeciderKey;
+        var i = last is null ? -1 : Data.Participants.FindIndex(p => p.Key == last);
+        return Data.Participants[(i + 1) % Data.Participants.Count].Key;
+    }
+
+    /// <summary>A vote, or a changed vote. Refused once the vote is closed (by the event's time, so every client agrees).</summary>
+    public OperationResult CastVote(Guid id, int choice, string voterKey)
+    {
+        var d = Data.Decisions.FirstOrDefault(x => x.Id == id);
+        if (d is null || d.Cancelled) return OperationResult.Fail("No such vote");
+        if (d.IsClosed(clock.GetUtcNow())) return OperationResult.Fail("Voting has closed");
+        if (choice < 0 || choice >= d.Choices.Count) return OperationResult.Fail("No such choice");
+        if (Data.Participants.All(p => p.Key != voterKey)) return OperationResult.Fail("Only players in the session can vote");
+        if (d.Votes.TryGetValue(voterKey, out var old) && old == choice) return OperationResult.Success();
+        d.Votes[voterKey] = choice;
+        Record(SessionEventKind.VoteCast, voterKey, $"{id}");
+        return OperationResult.Success();
+    }
+
+    public OperationResult CloseDecision(Guid id, string actor)
+    {
+        var d = Data.Decisions.FirstOrDefault(x => x.Id == id);
+        if (d is null || d.Cancelled) return OperationResult.Fail("No such vote");
+        var now = clock.GetUtcNow();
+        if (d.IsClosed(now)) return OperationResult.Success("Already closed");
+        d.ClosedUtc = now;
+        Record(SessionEventKind.DecisionClosed, actor, $"{id}");
+        return OperationResult.Success();
+    }
+
+    public OperationResult CancelDecision(Guid id, string actor)
+    {
+        var d = Data.Decisions.FirstOrDefault(x => x.Id == id);
+        if (d is null) return OperationResult.Fail("No such vote");
+        if (d.Cancelled) return OperationResult.Success();
+        d.Cancelled = true;
+        if (Data.State == SessionState.DungeonDecision) ApplyTransition(SessionState.InsideTreasureDungeon, "Door vote cancelled", actor, isOverride: false);
+        Record(SessionEventKind.DecisionCancelled, actor, $"{id}");
+        return OperationResult.Success();
+    }
+
+    /// <summary>
+    /// What actually happened at the door, separate from the vote. Can be recorded again to correct it. A door that
+    /// opened returns to the dungeon; one that didn't ends the run (Recording rewards).
+    /// </summary>
+    public OperationResult RecordOutcome(Guid id, int? actualChoice, Dungeon.DecisionResult result, string? selectorKey, bool finalChamber, string actor)
+    {
+        var d = Data.Decisions.FirstOrDefault(x => x.Id == id);
+        if (d is null || d.Cancelled) return OperationResult.Fail("No such vote");
+        if (result == Dungeon.DecisionResult.Pending) return OperationResult.Fail("Choose what happened");
+        if (actualChoice is { } c && (c < 0 || c >= d.Choices.Count)) return OperationResult.Fail("No such choice");
+        if (selectorKey is not null && Data.Participants.All(p => p.Key != selectorKey)) return OperationResult.Fail("The door opener isn't in the session");
+        if (d.Result == result && d.ActualChoice == actualChoice && d.SelectorKey == selectorKey && d.FinalChamber == finalChamber) return OperationResult.Success();
+        var now = clock.GetUtcNow();
+        if (!d.IsClosed(now)) d.ClosedUtc = now;
+        d.ActualChoice = actualChoice;
+        d.Result = result;
+        d.SelectorKey = selectorKey;
+        d.FinalChamber = finalChamber && result == Dungeon.DecisionResult.Success;
+        d.OutcomeUtc ??= now;
+        if (Data.State == SessionState.DungeonDecision)
+            ApplyTransition(result == Dungeon.DecisionResult.Success ? SessionState.InsideTreasureDungeon : SessionState.RecordingRewards,
+                result == Dungeon.DecisionResult.Success ? "The door opened" : "The door didn't open", actor, isOverride: false);
+        Record(SessionEventKind.DecisionOutcome, actor, $"{id}: {result}, choice {actualChoice?.ToString() ?? "?"}, by {selectorKey ?? "unattributed"}{(d.FinalChamber ? ", final chamber" : "")}");
+        return OperationResult.Success();
+    }
+
     // ---- Lost Kitty ----------------------------------------------------------------------------------------------
 
     /// <summary>Records a wrong turn or reunion. Ignored if the same (player, destination, kind) was recorded already.</summary>

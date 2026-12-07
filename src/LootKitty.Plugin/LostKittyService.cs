@@ -105,17 +105,21 @@ internal sealed class LostKittyService : IDisposable
 
         Resubscribe();
         var engine = sessions.Engine;
-        if (engine is not { IsActive: true } || !settings.LostKittyEnabled || !clientState.IsLoggedIn)
+        if (engine is not { IsActive: true } || !clientState.IsLoggedIn)
         {
-            Board = TravelBoard.Empty;
-            Me = null;
-            wasLost = false;
+            Clear();
             return;
         }
 
         var destination = express.Destination?.Location;
         var mine = ReadSelf(destination);
+        // Sent even with Lost Kitty off (then without a zone), so "leave me out of rankings" reaches everyone.
         Report(mine);
+        if (!settings.LostKittyEnabled)
+        {
+            Clear();
+            return;
+        }
 
         var ctx = new TravelContext(engine.State, destination, engine.Data.DestinationRevision, HostKey(engine.Data));
         var inputs = engine.Data.Participants.Select(p => Input(p, mine)).ToList();
@@ -124,6 +128,13 @@ internal sealed class LostKittyService : IDisposable
 
         foreach (var incident in Board.NewIncidents) OnIncident(incident, engine.Data);
         NoticeIfLost(destination);
+    }
+
+    private void Clear()
+    {
+        Board = TravelBoard.Empty;
+        Me = null;
+        wasLost = false;
     }
 
     private void Resubscribe()
@@ -181,14 +192,15 @@ internal sealed class LostKittyService : IDisposable
     {
         var sync = sessions.Sync;
         if (sync is not { Status: SyncStatus.Online } || !settings.MultiplayerConsent) return;
-        var share = settings.ShareZone;
+        var share = settings.ShareZone && settings.LostKittyEnabled;
         var report = new StatusReport(
             share ? mine.TerritoryId : null,
             share ? mine.Instance : null,
             share && settings.SharePosition ? mine.Distance : DistanceBucket.Unknown,
             mine.Flags,
             share,
-            settings.TrackLostKittyStats);
+            settings.TrackLostKittyStats,
+            !settings.ExcludeMeFromRankings);
         if (reporter.ShouldSend(report)) sync.SendStatus(report);
     }
 

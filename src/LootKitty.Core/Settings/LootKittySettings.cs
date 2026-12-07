@@ -35,6 +35,14 @@ public sealed class LootKittySettings
     /// <summary>Echo LootKitty notices in my own chat log (local only; never party chat).</summary>
     public bool ChatNotifications { get; set; } = true;
 
+    // Door Democracy
+    public LootKitty.Core.Dungeon.VotingMode DefaultVotingMode { get; set; } = LootKitty.Core.Dungeon.VotingMode.Majority;
+    public int VoteSeconds { get; set; } = 30;
+    /// <summary>Use the game's treasure dungeon messages (portal, gates, who touched the gate). Host records them.</summary>
+    public bool AutoDetectDungeon { get; set; } = true;
+    /// <summary>Local chat notice when a door vote opens and when it ends.</summary>
+    public bool VoteNotices { get; set; } = true;
+
     // Kitty Express
     /// <summary>After a Kitty Express teleport, place the treasure flag once the destination zone has loaded.</summary>
     public bool AutoFlagAfterTeleport { get; set; } = true;

@@ -12,7 +12,10 @@ namespace LootKitty.Plugin;
 /// The first time any of this would use the relay, the one-time notice asks first.
 ///
 /// Party data: Dalamud <c>IPartyList</c> (Length, PartyLeaderIndex, member Name/World; checked in Dalamud.xml of the
-/// installed build). Same-world parties verified in game (Phase 1 probe); cross-world parties are not verified yet.
+/// installed build), verified in game for same-world parties. A cross-world party leaves <c>IPartyList</c> empty (seen in
+/// game 2026-12-06), so then the party comes from FFXIVClientStructs <c>InfoProxyCrossRealm</c> (fields checked by
+/// reflection on the installed assembly 2026-12-06: <c>IsCrossRealmParty()</c>, <c>LocalPlayerGroupIndex</c>,
+/// <c>CrossRealmGroups[].GroupMembers[]</c> with <c>NameString</c>, <c>HomeWorld</c> (World row id), <c>IsPartyLeader</c>).
 /// </summary>
 internal sealed class PartySessionService : IDisposable
 {
@@ -21,6 +24,7 @@ internal sealed class PartySessionService : IDisposable
     private readonly IFramework framework;
     private readonly IPartyList party;
     private readonly IPlayerState playerState;
+    private readonly IDataManager data;
     private readonly SessionController sessions;
     private readonly LootKittySettings settings;
     private readonly DebugLog log;
@@ -34,8 +38,9 @@ internal sealed class PartySessionService : IDisposable
     private DateTime nextRegisterUtc;
     private bool registerInFlight;
 
-    public PartySessionService(IFramework framework, IPartyList party, IPlayerState playerState, SessionController sessions, LootKittySettings settings, DebugLog log)
+    public PartySessionService(IFramework framework, IPartyList party, IPlayerState playerState, IDataManager data, SessionController sessions, LootKittySettings settings, DebugLog log)
     {
+        this.data = data;
         this.framework = framework;
         this.party = party;
         this.playerState = playerState;
@@ -143,7 +148,7 @@ internal sealed class PartySessionService : IDisposable
 
     private PartyInfo? ReadParty()
     {
-        if (party.Length < 2) return null;
+        if (party.Length < 2) return ReadCrossWorldParty();
         var members = new List<(string, string)>();
         for (var i = 0; i < party.Length; i++)
         {
@@ -153,6 +158,32 @@ internal sealed class PartySessionService : IDisposable
         var leaderIndex = (int)party.PartyLeaderIndex;
         if (members.Count < 2 || leaderIndex < 0 || leaderIndex >= members.Count) return null;
         return new PartyInfo(members[leaderIndex].Item1, members[leaderIndex].Item2, members);
+    }
+
+    /// <summary>Cross-world party (Party Finder across worlds): the local player's group from the game's cross-realm data.</summary>
+    private unsafe PartyInfo? ReadCrossWorldParty()
+    {
+        if (!FFXIVClientStructs.FFXIV.Client.UI.Info.InfoProxyCrossRealm.IsCrossRealmParty()) return null;
+        var proxy = FFXIVClientStructs.FFXIV.Client.UI.Info.InfoProxyCrossRealm.Instance();
+        if (proxy == null) return null;
+        var groupIndex = proxy->LocalPlayerGroupIndex;
+        var groups = proxy->CrossRealmGroups;
+        if (groupIndex >= groups.Length) return null;
+        var group = groups[groupIndex];
+        var members = new List<(string, string)>();
+        var leader = -1;
+        var worlds = data.GetExcelSheet<Lumina.Excel.Sheets.World>();
+        for (var i = 0; i < group.GroupMemberCount && i < group.GroupMembers.Length; i++)
+        {
+            var m = group.GroupMembers[i];
+            var name = m.NameString;
+            if (string.IsNullOrEmpty(name)) continue;
+            var world = m.HomeWorld > 0 && worlds.TryGetRow((uint)m.HomeWorld, out var w) ? w.Name.ExtractText() : "";
+            if (m.IsPartyLeader) leader = members.Count;
+            members.Add((name, world));
+        }
+        if (members.Count < 2 || leader < 0) return null;
+        return new PartyInfo(members[leader].Item1, members[leader].Item2, members);
     }
 
     /// <summary>My roster hash, from my own entry in the party list (the same source the host uses).</summary>

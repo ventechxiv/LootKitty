@@ -15,7 +15,9 @@ public sealed record StatusReport(
     /// <summary>False: the player turned off sharing their whereabouts; shown as "location unknown", never lost.</summary>
     bool Tracked,
     /// <summary>False: the player turned off Lost Kitty statistics; no incidents are recorded for them.</summary>
-    bool Stats)
+    bool Stats,
+    /// <summary>False: the player left themselves out of rankings and awards (Lucky Kitty etc.).</summary>
+    bool Ranked = true)
 {
     private static readonly TravelFlags[] KnownFlags = System.Enum.GetValues<TravelFlags>().Where(f => f != TravelFlags.None).ToArray();
 
@@ -27,6 +29,7 @@ public sealed record StatusReport(
         ["flags"] = new JsonArray(KnownFlags.Where(f => Flags.HasFlag(f)).Select(f => (JsonNode)f.ToString()).ToArray()),
         ["tracked"] = Tracked,
         ["stats"] = Stats,
+        ["ranked"] = Ranked,
     };
 
     /// <summary>Lenient: unknown flags and distances are ignored (a newer client may send more).</summary>
@@ -43,7 +46,8 @@ public sealed record StatusReport(
             distance,
             flags,
             o["tracked"]?.GetValue<bool>() ?? true,
-            o["stats"]?.GetValue<bool>() ?? true);
+            o["stats"]?.GetValue<bool>() ?? true,
+            o["ranked"]?.GetValue<bool>() ?? true);
     }
 
     /// <summary>Unchanged apart from the timing: whether a new report is worth sending.</summary>

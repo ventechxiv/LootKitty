@@ -84,6 +84,11 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
 | `member.join` | relay | `{ "memberId", "name", "world" }` | — |
 | `member.leave` | relay / member | `{ "memberId" }` | a member may leave themselves |
 | `host.change` | relay | `{ "memberId" }` | — |
+| `decision.open` | host | `{ "id", "floor", "choices": [string], "mode", "seconds" }` | host only; 2–6 choices of ≤ 24 characters; known mode; floor 1–20; 0–300 s (0 = a door recorded without a vote) |
+| `vote.cast` | anyone | `{ "id", "choice" }` | choice 0–5. Clients refuse it if the vote was cancelled, closed, or the event's `utc` is past the timer, so all agree |
+| `decision.close` | host | `{ "id" }` | host only (closes voting early) |
+| `decision.cancel` | host | `{ "id" }` | host only |
+| `decision.outcome` | host | `{ "id", "actualChoice": int or null, "result": "Success|Failure", "selector": "Name@World" or null, "finalChamber" }` | host only; may be sent again to correct it. Luck counts only for `selector` |
 | `lostkitty.incident` | host | `{ "key", "name", "kind": "WrongZone|WrongInstance|Reunion", "revision", "delaySeconds" }` | host only; known kind; revision ≥ 0; delay 0–86400 s. Clients record one per (key, revision, kind) |
 
 Host migration: if the host is disconnected for 60 s while another member is connected, the relay promotes the
@@ -101,15 +106,25 @@ Rules the relay applies to every command:
 
 Worked examples (event logs and the state every client derives): `apply` in `protocol/test-vectors.json`.
 
+## Door Democracy
+
+The relay only checks shapes and who may send what; the vote itself is worked out on each client from the log
+(`Dungeon/DoorDecision.cs`, `Voting.Tally`): counts, who voted, time left from `openedUtc` + seconds (event times
+come from the relay, so every client agrees), and the winner by mode. Majority and Anonymous: most votes, a tie has no
+winner. RandomTieBreaker: a tie is decided by SHA-256 of `lootkitty-tie-v1|<decision id>`. MapOwnerDecides,
+HostDecides, RotatingCaptain: the decider's vote (fixed when the vote opens; the captain passes to the next player in
+party order), majority if they don't vote. Anonymous hides each player's choice on screen; the relay log still records
+it. What actually happened is recorded separately (`decision.outcome`) and never changes the vote result.
+
 ## Travel status (Lost Kitty)
 
 Each client reports where its player is, so the party panel can show who has arrived and who took a wrong turn.
 
-- Status: `{ "territory": number|null, "instance": number|null, "distance": "Unknown|AtTreasure|Near|Far", "flags": [...], "tracked": bool, "stats": bool }`.
+- Status: `{ "territory": number|null, "instance": number|null, "distance": "Unknown|AtTreasure|Near|Far", "flags": [...], "tracked": bool, "stats": bool, "ranked": bool }`.
   Flags: `Loading`, `Teleporting`, `Casting`, `InCombat`, `InCutscene`, `BoundByDuty`, `Occupied`, `InTreasureDungeon`.
 - Privacy: `territory`/`instance` are null unless the player shares their zone; `distance` is a bucket (≤ 25 yalms,
   ≤ 150, farther) and only sent when the player shares position; never a position. `tracked: false`: the player opted
-  out (shown as "location unknown", never lost). `stats: false`: no incidents are recorded for them.
+  out (shown as "location unknown", never lost). `stats: false`: no incidents are recorded for them. `ranked: false`: left out of awards and rankings on every screen.
 - Clients send on change, at most every 5 s, plus every 60 s unchanged; the relay drops statuses that come faster than
   one per 2 s per connection. It passes on only the fields above (unknown flags and fields are removed; vectors:
   `status` in `protocol/test-vectors.json`) and keeps the latest one with the socket, so a member who connects later

@@ -28,6 +28,13 @@ public interface ISessionActions
     OperationResult End();
     /// <summary>Host only in a multiplayer session (one copy of the statistics); others get a quiet failure.</summary>
     OperationResult RecordLostKittyIncident(LostKitty.LostKittyIncident incident);
+
+    // Door Democracy (host opens, closes, cancels and records; everyone votes).
+    OperationResult OpenDecision(Guid id, int floor, IReadOnlyList<string> choices, Dungeon.VotingMode mode, int seconds);
+    OperationResult CastVote(Guid id, int choice);
+    OperationResult CloseDecision(Guid id);
+    OperationResult CancelDecision(Guid id);
+    OperationResult RecordOutcome(Guid id, int? actualChoice, Dungeon.DecisionResult result, string? selectorKey, bool finalChamber);
 }
 
 public sealed class LocalSessionActions(SessionEngine engine, Func<string> actor) : ISessionActions
@@ -64,4 +71,12 @@ public sealed class LocalSessionActions(SessionEngine engine, Func<string> actor
 
     public OperationResult RecordLostKittyIncident(LostKitty.LostKittyIncident i) =>
         engine.RecordLostKittyIncident(i.MemberKey, i.Name, i.Kind, i.DestinationRevision, i.Delay.TotalSeconds, actor());
+
+    public OperationResult OpenDecision(Guid id, int floor, IReadOnlyList<string> choices, Dungeon.VotingMode mode, int seconds) =>
+        engine.OpenDecision(id, floor, choices, mode, seconds, actor());
+    public OperationResult CastVote(Guid id, int choice) => engine.CastVote(id, choice, actor());
+    public OperationResult CloseDecision(Guid id) => engine.CloseDecision(id, actor());
+    public OperationResult CancelDecision(Guid id) => engine.CancelDecision(id, actor());
+    public OperationResult RecordOutcome(Guid id, int? actualChoice, Dungeon.DecisionResult result, string? selectorKey, bool finalChamber) =>
+        engine.RecordOutcome(id, actualChoice, result, selectorKey, finalChamber, actor());
 }
