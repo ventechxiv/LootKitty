@@ -34,8 +34,8 @@ internal sealed class PartySessionService : IDisposable
     private DateTime partyChangedUtc = DateTime.UtcNow;
     private DateTime nextLookupUtc;
     private bool lookupInFlight;
-    private (string Key, string Code, string Signature)? registered;
-    private DateTime nextRegisterUtc;
+    private readonly PartyRegistration registration = new();
+    private string conflictToldFor = "";
     private bool registerInFlight;
 
     public PartySessionService(IFramework framework, IPartyList party, IPlayerState playerState, IDataManager data, SessionController sessions, LootKittySettings settings, DebugLog log)
@@ -95,24 +95,38 @@ internal sealed class PartySessionService : IDisposable
         Task.Run(async () =>
         {
             string? code = null;
-            try
+            var answered = false;
+            for (var attempt = 0; attempt < 2 && !answered; attempt++)
             {
-                code = await RelayApi.LookupPartyAsync(Http, baseUri, p.Key, me, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
-            {
-                log.Add(DebugCategory.Sync, "Party lookup failed: " + ex.Message);
+                try
+                {
+                    if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                    code = await RelayApi.LookupPartyAsync(Http, baseUri, p.Key, me, CancellationToken.None).ConfigureAwait(false);
+                    answered = true;
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+                {
+                    log.Add(DebugCategory.Sync, "Party lookup failed: " + ex.Message);
+                }
             }
             await framework.RunOnFrameworkThread(() =>
             {
                 lookupInFlight = false;
                 if (sessions.Engine is { IsActive: true } || sessions.IsMultiplayer) return;
-                if (code is not null && handledCodes.Add(code))
+                // Start is a clear wish to be in the party's session, also after leaving or dropping out of it.
+                if (code is not null && !sessions.IsGone(code))
                 {
+                    handledCodes.Add(code);
                     sessions.JoinMultiplayer(code);
                     return;
                 }
                 sessions.Start(name, simulated: false);
+                if (!answered)
+                {
+                    // Sharing now could make a second session next to the party's own.
+                    sessions.LastMessage = "Couldn't check whether your party already has a session, so this one is on your PC only. If nobody else started one, share it with the button below.";
+                    return;
+                }
                 sessions.CreateMultiplayer(name);
             }).ConfigureAwait(false);
         });
@@ -135,7 +149,6 @@ internal sealed class PartySessionService : IDisposable
             partySignature = signature;
             partyChangedUtc = now;
             nextLookupUtc = now;
-            nextRegisterUtc = now;
             if (Party is not null) log.Add(DebugCategory.PartyLocation, $"Party changed: {Party.Members.Count} members, leader {Party.LeaderName}");
         }
         if (!settings.AutoPartySessions || !playerState.IsLoaded)
@@ -209,26 +222,26 @@ internal sealed class PartySessionService : IDisposable
         var hosting = sync is { IsHost: true, Status: SyncStatus.Online } && sync.Data.Imported && settings.MultiplayerConsent;
 
         // Stop advertising: session over, no longer host, left the party, or the leader changed (new key).
-        if (registered is { } old && (!hosting || Party is null || Party.Key != old.Key || sync!.Info.Code != old.Code))
+        if (registration.Active is { } old && (!hosting || Party is null || Party.Key != old.Key || sync!.Info.Code != old.Code))
         {
-            registered = null;
+            registration.Clear();
             if (TryBaseUri(out var b) && (sync?.Info.Token ?? lastToken) is { } t)
                 Fire(() => RelayApi.UnregisterPartyAsync(Http, b, old.Key, old.Code, t, CancellationToken.None), "unregister");
         }
         if (!hosting || Party is not { IsParty: true } p || !TryBaseUri(out var baseUri)) return;
         lastToken = sync!.Info.Token;
-        if (registered?.Signature == p.Signature && now < nextRegisterUtc) return;
+        if (!registration.ShouldRegister(sync.Info.Code, p.Signature, now)) return;
 
         var code = sync.Info.Code;
         var token = sync.Info.Token!;
         registerInFlight = true;
-        nextRegisterUtc = now + PartyDiscovery.RegisterRefresh;
+        registration.Started(code, p.Signature, now);
         Task.Run(async () =>
         {
-            var ok = false;
+            System.Net.HttpStatusCode? answer = null;
             try
             {
-                ok = await RelayApi.RegisterPartyAsync(Http, baseUri, p.Key, code, token, p.Roster, CancellationToken.None).ConfigureAwait(false);
+                answer = await RelayApi.RegisterPartyStatusAsync(Http, baseUri, p.Key, code, token, p.Roster, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
             {
@@ -237,9 +250,18 @@ internal sealed class PartySessionService : IDisposable
             await framework.RunOnFrameworkThread(() =>
             {
                 registerInFlight = false;
-                if (ok) registered = (p.Key, code, p.Signature);
-                Status = ok ? $"Session shared with the party ({p.Members.Count} members)" : "Couldn't share the session with the party (another session may be registered for it)";
-                if (!ok) nextRegisterUtc = DateTime.UtcNow + TimeSpan.FromMinutes(1);
+                if (answer is { } a && (int)a is >= 200 and < 300)
+                {
+                    registration.Succeeded(p.Key, code, DateTime.UtcNow);
+                    Status = $"Session shared with the party ({p.Members.Count} members)";
+                    return;
+                }
+                registration.Failed(DateTime.UtcNow);
+                var conflict = answer == System.Net.HttpStatusCode.Conflict;
+                Status = conflict ? "Your party already has another LootKitty session" : "Couldn't share the session with the party; trying again in a minute";
+                if (!conflict || conflictToldFor == code) return;
+                conflictToldFor = code;
+                sessions.LastMessage = "Your party already has another LootKitty session, so members won't join this one by themselves. End this one and press Start to join theirs, or give them this session's code.";
             }).ConfigureAwait(false);
         });
     }

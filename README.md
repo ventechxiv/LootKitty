@@ -2,7 +2,7 @@
 
 *Find treasure. Make gil. Blame the kitty.*
 
-A Dalamud plugin for treasure map nights with your party. **Testing build (0.5.1.0)**: expect rough edges, and please
+A Dalamud plugin for treasure map nights with your party. **Testing build (0.5.2.0)**: expect rough edges, and please
 report what you find.
 
 ## Install (testers)
@@ -38,7 +38,7 @@ If you loaded a test zip as a dev plugin before, remove it first (`/xlsettings` 
   doors, streaks, final chambers, gil, loot value, profit, best drop, Lost Kitty. Rates show their sample size. Only the
   sessions on your PC; no public board.
 - **Recap.** A map-night summary ready to paste into Discord, from the Profit Tracker or any session in history.
-- Session history, debug window (`/lk debug`).
+- Session history, what's new in each version (`/lk changelog`), debug window (`/lk debug`).
 - **Compact overlay** (`/lk overlay`). One small window that shows what matters right now: where to go and the
   teleport button, the treasure, the door vote (vote right there), or the rewards of the map you just finished. Lockable,
   see-through, hides in cutscenes and other duties.

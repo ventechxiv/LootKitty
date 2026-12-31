@@ -168,6 +168,133 @@ public class AuditFixTests
         Assert.Single(net.Relay.Log, e => e["op"]!.GetValue<string>() == Ops.SessionImport);
     }
 
+    // ---- A5, A9 ----------------------------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("not_found", true)]
+    [InlineData("quota", false)]
+    [InlineData("taken", false)]
+    public void A_refused_join_ends_and_says_whether_the_session_is_gone(string code, bool gone)
+    {
+        var c = new SimClient("Zoey", "Lamia", new ManualClock(Fixtures.T0));
+        c.Session.OnConnected();
+        c.Session.OnMessage($$"""{"type":"error","commandId":null,"code":"{{code}}","message":"m"}""");
+        Assert.Equal(SyncStatus.Closed, c.Session.Status);
+        Assert.Equal(gone, c.Session.Gone);
+    }
+
+    // ---- A6 --------------------------------------------------------------------------------------------------------
+
+    [Fact]
+    public void Party_registration_waits_after_a_failure_and_follows_changes_at_once()
+    {
+        var now = new DateTime(2026, 12, 31, 20, 0, 0, DateTimeKind.Utc);
+        var r = new PartyRegistration();
+        Assert.True(r.ShouldRegister("AAAA", "party1", now));
+        r.Started("AAAA", "party1", now);
+        r.Failed(now);
+        Assert.False(r.ShouldRegister("AAAA", "party1", now.AddSeconds(59)));
+        Assert.True(r.ShouldRegister("AAAA", "party1", now.AddSeconds(60)));
+        Assert.True(r.ShouldRegister("AAAA", "party2", now.AddSeconds(1)));
+        Assert.True(r.ShouldRegister("BBBB", "party1", now.AddSeconds(1)));
+        r.Started("AAAA", "party1", now);
+        r.Succeeded("key", "AAAA", now);
+        Assert.Equal(("key", "AAAA"), r.Active);
+        Assert.False(r.ShouldRegister("AAAA", "party1", now + PartyDiscovery.RegisterRefresh - TimeSpan.FromSeconds(1)));
+        Assert.True(r.ShouldRegister("AAAA", "party1", now + PartyDiscovery.RegisterRefresh));
+        r.Clear();
+        Assert.Null(r.Active);
+        Assert.True(r.ShouldRegister("AAAA", "party1", now));
+    }
+
+    // ---- A7 --------------------------------------------------------------------------------------------------------
+
+    [Fact]
+    public void A_session_set_aside_comes_back_only_for_its_character()
+    {
+        using var dir = new TempDir();
+        var (net, host, _) = Party();
+        Assert.Equal("Nyxxie@Lamia", host.Session.OwnerKey);
+        Assert.Null(new SimClient("Lily", "Lamia", net.Clock).Session.OwnerKey);
+        var repo = new Persistence.SessionRepository(dir.Path);
+        repo.SaveCurrent(host.Session.Data);
+        repo.Park(host.Session.Data, host.Session.OwnerKey!);
+        Assert.Null(repo.LoadCurrent().Value);
+        Assert.Null(repo.TakeParked("Zoey@Lamia"));
+
+        var back = repo.TakeParked("Nyxxie@Lamia")!;
+        Assert.Equal(host.Session.Info.Token, back.Sync!.Token);
+        Assert.NotNull(repo.LoadCurrent().Value);
+        Assert.Null(repo.TakeParked("Nyxxie@Lamia"));
+
+        host.Disconnect();
+        var again = new SimClient("Nyxxie", "Lamia", net.Clock, restored: back);
+        net.Clients.Add(again);
+        again.Connect(net.Relay);
+        net.Settle();
+        Assert.Equal(SyncStatus.Online, again.Session.Status);
+        Assert.Equal("Nyxxie@Lamia", again.Session.OwnerKey);
+    }
+
+    [Fact]
+    public void Archiving_a_session_drops_only_its_own_older_set_aside_copy()
+    {
+        using var dir = new TempDir();
+        var (_, host, _) = Party();
+        var (_, other, _) = Party();
+        other.Session.Data.SessionId = Guid.NewGuid();
+        var repo = new Persistence.SessionRepository(dir.Path);
+        repo.Park(host.Session.Data, "Nyxxie@Lamia");
+        repo.Park(other.Session.Data, "Lily@Lamia");
+        repo.Archive(host.Session.Data);
+        Assert.Null(repo.TakeParked("Nyxxie@Lamia"));
+        Assert.NotNull(repo.TakeParked("Lily@Lamia"));
+    }
+
+    // ---- A8 --------------------------------------------------------------------------------------------------------
+
+    [Fact]
+    public void Entering_and_leaving_the_dungeon_from_traveling_lets_the_party_move_on()
+    {
+        var (net, host, _) = Party();
+        host.Actions.Advance();
+        net.Settle();
+        Assert.Equal(SessionState.Traveling, host.Session.Data.State);
+        Assert.True(SessionStateRules.DungeonEntryApplies(host.Session.Data.State));
+        host.Actions.SetState(SessionState.InsideTreasureDungeon, true, "Entered the treasure dungeon");
+        net.Settle();
+        Assert.False(host.Session.Engine.Advance("Nyxxie@Lamia").Ok);
+        Assert.True(host.Session.Engine.TransitionTo(SessionState.RecordingRewards, "Left the treasure dungeon", "Nyxxie@Lamia").Ok);
+        Assert.True(host.Session.Engine.Advance("Nyxxie@Lamia").Ok);
+        foreach (var s in new[] { SessionState.Preparing, SessionState.InsideTreasureDungeon, SessionState.DungeonDecision, SessionState.RecordingRewards, SessionState.SessionCompleted })
+            Assert.False(SessionStateRules.DungeonEntryApplies(s));
+    }
+
+    // ---- A9, A14 ---------------------------------------------------------------------------------------------------
+
+    private sealed class DropsTransport(Exception? error) : ITransport
+    {
+        public Task ConnectAsync(Uri uri, CancellationToken ct) => Task.CompletedTask;
+        public Task SendAsync(string text, CancellationToken ct) => Task.CompletedTask;
+        public Task<string?> ReceiveAsync(CancellationToken ct) => error is null ? Task.FromResult<string?>(null) : throw error;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // an exception nobody expected must not end reconnecting
+    public async Task Being_dropped_right_after_connecting_backs_off_but_keeps_trying(bool unexpected)
+    {
+        var made = 0;
+        var log = new DebugLog(TimeProvider.System);
+        var session = new SyncSession(SyncSession.NewData("http://relay.test", "K7QX2MPA"), "Zoey", "Lamia", TimeProvider.System, log);
+        var c = new SyncConnection(session, new Uri("ws://relay.test"), () => { Interlocked.Increment(ref made); return new DropsTransport(unexpected ? new NotSupportedException("x") : null); }, log);
+        c.Start();
+        await Task.Delay(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken); // tries at 0, 1 and 3 s; the next at 7 s
+        c.Dispose();
+        Assert.Equal(3, made);
+    }
+
     // ---- A4 --------------------------------------------------------------------------------------------------------
 
     private sealed class FakeTransport(bool answers, bool failSends) : ITransport

@@ -48,6 +48,7 @@ internal sealed class DungeonService : IDisposable
     private Guid announcedOpen;
     private Guid announcedResult;
     private DateTime nextTick;
+    private uint lastTerritory;
 
     public DungeonService(SessionController sessions, LootKittySettings settings, IFramework framework, IClientState clientState, IChatGui chat, Notifier notices, IDataManager data, DebugLog log)
     {
@@ -59,6 +60,7 @@ internal sealed class DungeonService : IDisposable
         this.notices = notices;
         this.log = log;
         LoadTerritories(data);
+        lastTerritory = clientState.TerritoryType;
         chat.LogMessage += OnLogMessage;
         clientState.TerritoryChanged += OnTerritoryChanged;
         framework.Update += OnUpdate;
@@ -159,10 +161,20 @@ internal sealed class DungeonService : IDisposable
 
     private void OnTerritoryChangedCore(uint territory)
     {
-        if (!dungeonTerritories.Contains(territory) || !CanRecord) return;
+        var left = dungeonTerritories.Contains(lastTerritory) && !dungeonTerritories.Contains(territory);
+        lastTerritory = territory;
+        if (!CanRecord) return;
         var engine = sessions.Engine!;
+        if (left && engine.State is SessionState.InsideTreasureDungeon or SessionState.DungeonDecision)
+        {
+            // Without this the next map would be refused ("the party is still in the current map").
+            sessions.Actions!.SetState(SessionState.RecordingRewards, false, "Left the treasure dungeon");
+            log.Add(DebugCategory.Dungeon, "Left the treasure dungeon");
+            return;
+        }
+        if (!dungeonTerritories.Contains(territory)) return;
         if (engine.CurrentEntry is not { IsFinished: false } current) return;
-        if (engine.State is not (SessionState.PortalDecision or SessionState.TreasureCombat or SessionState.GatheringAtTreasure)) return;
+        if (!SessionStateRules.DungeonEntryApplies(engine.State)) return;
         var actions = sessions.Actions!;
         actions.SetState(SessionState.InsideTreasureDungeon, force: engine.State != SessionState.PortalDecision, "Entered the treasure dungeon");
         actions.SetMapStatus(current.Id, MapStatus.InsideDungeon);

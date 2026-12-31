@@ -31,10 +31,14 @@ public static class RelayApi
         return b.Uri;
     }
 
-    public static async Task<bool> RegisterPartyAsync(HttpClient http, Uri baseUri, string partyKey, string code, string token, IReadOnlyList<string> roster, CancellationToken ct)
+    public static async Task<bool> RegisterPartyAsync(HttpClient http, Uri baseUri, string partyKey, string code, string token, IReadOnlyList<string> roster, CancellationToken ct) =>
+        (int)await RegisterPartyStatusAsync(http, baseUri, partyKey, code, token, roster, ct).ConfigureAwait(false) is >= 200 and < 300;
+
+    /// <summary>Conflict: another live session is registered for this party.</summary>
+    public static async Task<System.Net.HttpStatusCode> RegisterPartyStatusAsync(HttpClient http, Uri baseUri, string partyKey, string code, string token, IReadOnlyList<string> roster, CancellationToken ct)
     {
         using var r = await http.PostAsJsonAsync(Endpoint(baseUri, $"/v1/party/{partyKey}/register"), new { code, token, roster }, ct).ConfigureAwait(false);
-        return r.IsSuccessStatusCode;
+        return r.StatusCode;
     }
 
     public static async Task UnregisterPartyAsync(HttpClient http, Uri baseUri, string partyKey, string code, string token, CancellationToken ct)

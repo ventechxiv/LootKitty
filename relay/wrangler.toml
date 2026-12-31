@@ -19,3 +19,12 @@ class_name = "PartyDirectoryObject"
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["PartyDirectoryObject"]
+
+# New sessions per address (per Cloudflare location, approximate). Generous: several players can share one address.
+[[ratelimits]]
+name = "CREATE_LIMIT"
+namespace_id = "7301"
+
+  [ratelimits.simple]
+  limit = 20
+  period = 60

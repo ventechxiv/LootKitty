@@ -23,6 +23,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly WindowSystem windows = new("LootKitty");
     private readonly MainWindow mainWindow;
     private readonly DebugWindow debugWindow;
+    private readonly WhatsNewWindow whatsNew;
     private readonly MapDetectionService detection;
     private readonly KittyExpressService express;
     private readonly SessionController sessions;
@@ -75,6 +76,9 @@ public sealed class Plugin : IDalamudPlugin
         windows.AddWindow(mainWindow);
         windows.AddWindow(debugWindow);
         windows.AddWindow(overlay);
+        whatsNew = new WhatsNewWindow(settings, SaveSettings);
+        windows.AddWindow(whatsNew);
+        whatsNew.ShowIfUpdated(typeof(Plugin).Assembly.GetName().Version ?? new Version(0, 0));
         windows.AddWindow(new MultiplayerNoticeWindow(partySessions, SaveSettings));
         pi.UiBuilder.Draw += windows.Draw;
         pi.UiBuilder.OpenMainUi += ToggleMain;
@@ -83,7 +87,7 @@ public sealed class Plugin : IDalamudPlugin
 
         commands.AddHandler(LongCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Open LootKitty. Also: express · lost · queue · vote · profit · ranks · overlay · flag · recap · debug · probe",
+            HelpMessage = "Open LootKitty. Also: express · lost · queue · vote · profit · ranks · overlay · flag · recap · changelog · debug · probe",
         });
         commands.AddHandler(ShortCommand, new CommandInfo(OnCommand) { HelpMessage = "Short for /lootkitty." });
     }
@@ -182,6 +186,9 @@ public sealed class Plugin : IDalamudPlugin
             case "flag":
                 PlaceFlagCommand();
                 break;
+            case "changelog":
+                whatsNew.ShowAll();
+                break;
             case "debug":
                 debugWindow.Toggle();
                 break;
@@ -190,7 +197,7 @@ public sealed class Plugin : IDalamudPlugin
                 probe.Run();
                 break;
             default:
-                chat.Print("[LootKitty] /lk opens the window. Also: express · lost · queue · vote · profit · ranks · overlay · flag · recap · debug · probe");
+                chat.Print("[LootKitty] /lk opens the window. Also: express · lost · queue · vote · profit · ranks · overlay · flag · recap · changelog · debug · probe");
                 break;
         }
     }

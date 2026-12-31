@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="LootKitty.Core.Tests" />
+    <EmbeddedResource Include="..\..\CHANGELOG.md" LogicalName="LootKitty.CHANGELOG.md" />
   </ItemGroup>
 
 </Project>

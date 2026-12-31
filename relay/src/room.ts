@@ -9,6 +9,8 @@ export const MAX_IMPORT_FRAME = 64 * 1024;
 export const MAX_WELCOME_EVENTS = 128 * 1024;
 export const MAX_EVENTS = 10_000;
 export const HOST_GRACE_MS = 60_000;
+/** Without their token, a player gets their place back by name only after this long offline (by then the host's role has moved on). */
+export const NAME_TAKEOVER_MS = 60_000;
 export const IDLE_DELETE_MS = 12 * 60 * 60 * 1000;
 export const IDLE_RECHECK_MS = 60 * 60 * 1000;
 export const RATE_WINDOW_MS = 10_000;
@@ -175,7 +177,7 @@ export class Room implements RoomView {
   alarm(): number | null {
     if (!this.meta) return null;
     const now = this.env.now();
-    if (now - this.meta.lastActivity >= IDLE_DELETE_MS && this.env.connections().length === 0) {
+    if (now - this.meta.lastActivity >= IDLE_DELETE_MS && !this.anyoneConnected()) {
       this.store.deleteAll();
       this.meta = null;
       return null;
@@ -195,7 +197,7 @@ export class Room implements RoomView {
   nextAlarm(): number | null {
     if (!this.meta) return null;
     const now = this.env.now();
-    const connected = this.env.connections().length > 0;
+    const connected = this.anyoneConnected();
     let next = this.meta.lastActivity + IDLE_DELETE_MS;
     // Idle time is up but someone is still connected: look again in an hour, not every second.
     if (next <= now && connected) next = now + IDLE_RECHECK_MS;
@@ -220,12 +222,22 @@ export class Room implements RoomView {
     if (!name || name.length > 32 || world.length > 32) return this.error(conn, null, "invalid", "Name required (32 characters at most)");
     const token = str(msg.token);
     const lastSeq = typeof msg.lastSeq === "number" ? msg.lastSeq : 0;
+    // Everything that waits comes first: from here to the welcome nothing else can run in between, so two people joining
+    // at the same moment can't both take the last place or the same name.
+    const hash = token ? await this.env.hash(token) : null;
+    const freshToken = this.env.newToken();
+    const freshHash = await this.env.hash(freshToken);
+    if (!this.env.connections().includes(conn)) return; // gone while waiting
+    if (!this.meta || this.meta.ended) {
+      this.error(conn, null, "not_found", "That session has ended");
+      conn.close(4404, "ended");
+      return;
+    }
     const now = this.env.now();
     const newEvents: StoredEvent[] = [];
 
     let member: Member | undefined;
-    if (token) {
-      const hash = await this.env.hash(token);
+    if (hash) {
       member = activeMembers(this).find((m) => (m as Member).tokenHash === hash) as Member | undefined;
     }
     const known = member !== undefined;
@@ -234,21 +246,23 @@ export class Room implements RoomView {
     if (!member) {
       const same = activeMembers(this).find((m) => m.name === name && m.world === world) as Member | undefined;
       if (same) {
-        if (this.isConnected(same.memberId)) return this.error(conn, null, "taken", "That character is already connected to this session");
+        if (this.isConnected(same.memberId)) return this.refuse(conn, "taken", "That character is already connected to this session");
+        if (same.disconnectedUtc !== null && now - same.disconnectedUtc < NAME_TAKEOVER_MS)
+          return this.refuse(conn, "taken", "That character dropped out less than a minute ago; try again in a minute");
         member = same;
-        newToken = this.env.newToken();
-        member.tokenHash = await this.env.hash(newToken);
+        newToken = freshToken;
+        member.tokenHash = freshHash;
       }
     }
     if (!member) {
       const key = `${name}@${world}`;
       const wasManual = this.manualPlayers.includes(key);
-      if (!wasManual && playerCount(this) >= MAX_PLAYERS) return this.error(conn, null, "full", "Session is full");
+      if (!wasManual && playerCount(this) >= MAX_PLAYERS) return this.refuse(conn, "full", "Session is full");
       if (this.store.lastSeq() + 2 > MAX_EVENTS) return this.error(conn, null, "quota", "Session log is full; start a new session");
-      newToken = this.env.newToken();
+      newToken = freshToken;
       member = {
         memberId: `m${this.meta!.nextMember++}`, name, world, joinedUtc: now, left: false,
-        tokenHash: await this.env.hash(newToken), disconnectedUtc: null,
+        tokenHash: freshHash, disconnectedUtc: null,
       };
       this.members.push(member);
       if (wasManual) {
@@ -428,6 +442,17 @@ export class Room implements RoomView {
     this.store.saveMeta(this.meta!);
     this.broadcast(this.append(commandId, "relay", "host.change", { memberId: next.memberId }));
     this.presence();
+  }
+
+  /** Sockets that never became a member don't count: they can't take over the session or keep it alive. */
+  private anyoneConnected(): boolean {
+    return this.env.connections().some((c) => c.memberId !== null);
+  }
+
+  /** Answers a hello that can't be accepted. The client gives up on these, so the socket has no further use. */
+  private refuse(conn: Conn, code: ErrorCode, message: string): void {
+    this.error(conn, null, code, message);
+    conn.close(4403, code);
   }
 
   private isConnected(memberId: string, except?: Conn): boolean {

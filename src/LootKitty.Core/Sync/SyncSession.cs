@@ -92,6 +92,10 @@ public sealed class SyncSession
     public int PendingCount => pending.Count;
     /// <summary>Why the session closed, if it did.</summary>
     public string? CloseReason { get; private set; }
+    /// <summary>The relay says this session is over or never existed (its code is no use any more).</summary>
+    public bool Gone { get; private set; }
+    /// <summary>"Name@World" of the character this PC joined as; null before the first welcome. Its saved token is only for that character.</summary>
+    public string? OwnerKey => MemberId is { } id ? Data.Participants.FirstOrDefault(p => p.MemberId == id)?.Key : null;
 
     /// <summary>Frames to send. Set by the connection.</summary>
     public Action<string>? Outgoing { get; set; }
@@ -445,13 +449,15 @@ public sealed class SyncSession
         }
         if (commandId is not null) pending.RemoveAll(p => p.CommandId == commandId);
 
-        if (Status == SyncStatus.Joining && code is "not_found" or "full" or "taken" or "invalid")
+        if (Status == SyncStatus.Joining && code is "not_found" or "full" or "taken" or "invalid" or "quota")
         {
+            Gone = code == "not_found";
             Close(code switch
             {
                 "not_found" => "That session doesn't exist any more (or the code is wrong).",
                 "full" => "That session is full (8 players).",
-                "taken" => $"{Name}@{World} is already connected to that session.",
+                "taken" => $"{Name}@{World} is still connected to that session, or dropped out of it less than a minute ago. Try again in a minute.",
+                "quota" => "That session's log is full. Start a new session.",
                 _ => message,
             });
             return;

@@ -322,7 +322,15 @@ Owner's request: in a party, starting a session should just be multiplayer, with
 ## Audit fixes A1–A4 (released as 0.5.1.0 for testing 2026-12-31, see docs/AUDIT.md)
 Long sessions can be joined, stop sharing continues locally, no lost changes after a reconnect, dead connections are replaced.
 
+## Audit fixes A5–A9 and A11–A16 (released as 0.5.2.0 for testing 2026-12-31, see docs/AUDIT.md)
+Start rejoins the party's session, characters keep their own session, dungeon entry and exit are recorded, relay joins are stricter, "What's new" window.
+
+In-game checks:
+1. Two players: one leaves the session, then presses Start. They are back in the same session (same code).
+2. Join a session, switch character: it's set aside. Switch back: it reconnects.
+3. Host: Next map, then enter the treasure dungeon without setting a state. The Dashboard says inside; after leaving, Next map works.
+4. `/lk changelog` lists every version.
+
 ## Pending
-- Redeploy the relay (owner), so players still on 0.5.0.0 can join long sessions.
+- Redeploy the relay (owner): long sessions for players still on 0.5.0.0, and A11–A13.
 - In-game check of the fixes: stop sharing mid-session, then add a map and end the session; pull the network cable for two minutes and see it reconnect.
-- Audit findings A5–A9 and A11–A16.

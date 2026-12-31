@@ -257,7 +257,7 @@ internal sealed class MainWindow : Window
 
         ImGui.Separator();
         Theme.Heading("Session state (manual)");
-        Theme.Hint("Automatic detection arrives with Phases 2–5. Until then, and always as a correction, set the state by hand.");
+        Theme.Hint("The next map, the treasure dungeon and its doors are recorded by themselves (by the host's LootKitty). Set the rest here, or correct anything that's wrong.");
         foreach (var s in SessionStateRules.NextStates(d.State))
         {
             if (s == SessionState.SessionCompleted) continue;
@@ -350,6 +350,11 @@ internal sealed class MainWindow : Window
             }
         }
         if (!sync.Data.Imported) Theme.Hint(sync.IsHost ? "Sharing your session…" : "Waiting for the host to share the session…");
+        if (!sync.Data.Imported && !sync.IsHost && ImGui.SmallButton("Stop joining"))
+        {
+            sessions.CancelJoin();
+            return;
+        }
         if (sync.IsHost)
         {
             if (ImGui.SmallButton("Leave, keep it going")) ImGui.OpenPopup("##leavehost");

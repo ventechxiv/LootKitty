@@ -48,6 +48,13 @@ public static class SessionStateRules
     public static bool IsInsideTreasureContent(SessionState s) =>
         s is SessionState.TreasureCombat or SessionState.PortalDecision or SessionState.InsideTreasureDungeon or SessionState.DungeonDecision;
 
+    /// <summary>
+    /// Entering a treasure dungeon proves the party is there, whatever the state said: nothing records arriving or the
+    /// fight by itself, so it is usually still Traveling.
+    /// </summary>
+    public static bool DungeonEntryApplies(SessionState s) =>
+        s is SessionState.WaitingForMapLocation or SessionState.Traveling or SessionState.GatheringAtTreasure or SessionState.TreasureCombat or SessionState.PortalDecision;
+
     public static string Label(SessionState s) => s switch
     {
         SessionState.WaitingForMapLocation => "Waiting for map location",

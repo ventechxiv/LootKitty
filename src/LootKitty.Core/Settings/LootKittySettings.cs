@@ -88,6 +88,8 @@ public sealed class LootKittySettings
     public bool ReducedAnimation { get; set; }
     public bool ShowDebugWindowOnStart { get; set; }
     public bool OpenOnLogin { get; set; }
+    /// <summary>Last version whose "What's new" was shown.</summary>
+    public string LastSeenChangelog { get; set; } = "";
 
     /// <summary>Allows starting simulated sessions for testing. Simulated sessions are labelled and never counted in lifetime stats.</summary>
     public bool DevelopmentMode { get; set; }

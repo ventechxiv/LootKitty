@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { Conn, HOST_GRACE_MS, IDLE_DELETE_MS, IDLE_RECHECK_MS, NUDGE_MIN_MS, Room, StatusRecord } from "../src/room";
+import { Conn, NAME_TAKEOVER_MS, HOST_GRACE_MS, IDLE_DELETE_MS, IDLE_RECHECK_MS, NUDGE_MIN_MS, Room, StatusRecord } from "../src/room";
 import { MemoryStore } from "../src/store";
 
 class FakeConn implements Conn {
@@ -121,6 +121,47 @@ describe("room", () => {
     const [welcome] = back.take("welcome");
     expect(welcome).toMatchObject({ memberId: "m2", reset: false });
     expect(welcome.events.map((e: any) => e.seq)).toEqual([5]);
+  });
+
+  it("a dropped player's place can't be claimed by name within a minute, but can after it", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    await w.connect("Zoey");
+    host.close();
+    const early = await w.connect("Nyxxie");
+    expect(early.frames[0]).toMatchObject({ type: "error", code: "taken" });
+    expect(early.open).toBe(false);
+    w.now += NAME_TAKEOVER_MS;
+    w.room.alarm();
+    const back = await w.connect("Nyxxie");
+    expect(back.take("welcome")[0]).toMatchObject({ memberId: "m1", hostId: "m2" }); // the host's role moved on
+  });
+
+  it("simultaneous joins can't duplicate a player or exceed 8", async () => {
+    await w.connect("Nyxxie");
+    await Promise.all(["Zoey", "Zoey", ...Array.from({ length: 10 }, (_, i) => `P${i}`)].map((n) => w.connect(n)));
+    const names = w.room.members.map((m) => m.name);
+    expect(names.length).toBe(8);
+    expect(new Set(names).size).toBe(8);
+    expect(w.conns.filter((c) => c.open).length).toBe(8); // refused sockets are closed
+  });
+
+  it("a socket closed while joining leaves no ghost member", async () => {
+    const joining = w.connect("Nyxxie");
+    w.conns[0].close();
+    await joining;
+    expect(w.room.members).toEqual([]);
+  });
+
+  it("a socket that never joined doesn't keep the room awake or alive", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    host.close();
+    w.conns.push(new FakeConn(w));
+    w.now += HOST_GRACE_MS;
+    expect(w.room.alarm()! - w.now).toBeGreaterThan(60_000);
+    w.now += IDLE_DELETE_MS;
+    expect(w.room.alarm()).toBeNull();
   });
 
   it("splits a long log: a bounded welcome, then the rest in order", async () => {

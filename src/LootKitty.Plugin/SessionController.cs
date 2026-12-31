@@ -71,12 +71,74 @@ internal sealed class SessionController : IDisposable
     private void OnUpdateCore(IFramework _)
     {
         while (onFramework.TryDequeue(out var a)) a();
+        CheckCharacter();
         if (wantConnection && connection is null && Sync is not null && playerState.IsLoaded) Connect();
         connection?.Pump();
         if (saveDueUtc is { } due && DateTime.UtcNow >= due) Save();
         if (Sync is null) return;
         if (Sync.Data.State == SessionState.SessionCompleted) FinishMultiplayer("The host ended the session.");
         else if (Sync.Status == SyncStatus.Closed) FinishMultiplayer(Sync.CloseReason ?? "Left the multiplayer session.");
+    }
+
+    private string checkedCharacter = "";
+
+    /// <summary>
+    /// A multiplayer session belongs to the character that joined it: with another one logged in, it is set aside (not
+    /// continued under the wrong name) and comes back when its character does.
+    /// </summary>
+    private void CheckCharacter()
+    {
+        if (!playerState.IsLoaded || WorldName.Length == 0 || LocalName.Length == 0) return;
+        if (Sync is { OwnerKey: { } owner, Status: not SyncStatus.Closed } sync && owner != LocalKey)
+        {
+            sync.Changed -= SaveSoon;
+            wantConnection = false;
+            connection?.Dispose();
+            connection = null;
+            saveDueUtc = null;
+            Sync = null;
+            Actions = null;
+            try
+            {
+                repository.Park(sync.Data, owner);
+                LastMessage = $"The running session belongs to {owner}. It's kept for when you log in as them again.";
+            }
+            catch (IOException ex)
+            {
+                pluginLog.Error(ex, "Could not set the session aside");
+                LastMessage = "Could not set the other character's session aside: " + ex.Message;
+            }
+            log.Add(DebugCategory.Sync, LastMessage);
+        }
+        if (checkedCharacter == LocalKey) return;
+        if (Sync is not null || localEngine is { IsActive: true } || Busy) return; // looked at again once that ends
+        checkedCharacter = LocalKey;
+        try
+        {
+            if (repository.TakeParked(LocalKey) is { Sync: not null } parked)
+            {
+                AttachSync(new SyncSession(parked, LocalName, WorldName, TimeProvider.System, log), connect: settings.MultiplayerConsent);
+                if (settings.MultiplayerConsent) LastMessage = "Welcome back: reconnecting to your session.";
+                else ContinueLocally();
+            }
+        }
+        catch (IOException ex)
+        {
+            pluginLog.Error(ex, "Could not restore the session set aside");
+        }
+    }
+
+    private readonly HashSet<string> goneCodes = [];
+
+    /// <summary>That session is known to be over, so its code is no use (the party directory may still list it for a while).</summary>
+    public bool IsGone(string code) => goneCodes.Contains(code);
+
+    /// <summary>Gives up joining before the host shared the session.</summary>
+    public void CancelJoin()
+    {
+        if (Sync is not { Data.Imported: false } sync) return;
+        sync.StopSharing();
+        FinishMultiplayer("Stopped joining.");
     }
 
     // ---- Local ---------------------------------------------------------------------------------------------------
@@ -93,7 +155,9 @@ internal sealed class SessionController : IDisposable
         if (r.Value is null) return;
         if (r.Value.Sync is not null)
         {
-            AttachSync(new SyncSession(r.Value, LocalName, WorldName, TimeProvider.System, log), connect: settings.MultiplayerConsent);
+            // Connected by the first update, once it is clear that the session belongs to this character.
+            AttachSync(new SyncSession(r.Value, LocalName, WorldName, TimeProvider.System, log), connect: false);
+            wantConnection = settings.MultiplayerConsent;
             if (!settings.MultiplayerConsent)
             {
                 // Sharing was turned off: go on locally.
@@ -322,6 +386,7 @@ internal sealed class SessionController : IDisposable
         saveDueUtc = null;
         Sync = null;
         Actions = null;
+        if (sync.Gone || sync.Data.State == SessionState.SessionCompleted) goneCodes.Add(sync.Info.Code);
         if (sync.Data.Sync is { } info) info.Token = null; // the reconnect secret has no use in history
         if (sync.Data.Imported)
         {

@@ -1,5 +1,37 @@
 # LootKitty audit log
 
+## 2026-12-31: A5–A9 and A11–A16 fixed (released as 0.5.2.0 for testing, not tested in game)
+
+| # | Fix |
+|---|---|
+| A5 | Start joins the party's session even if the player left it before, unless that session is known to be over. If the lookup fails twice, the session starts on this PC only and says so, instead of making a second shared one. |
+| A6 | Registration is tried at once when the session or party changes, otherwise a minute after a failure (`PartyRegistration`). The host is told once when the party already has another session. |
+| A7 | A multiplayer session belongs to the character that joined it. With another character logged in it is set aside (`parked/`) and comes back when its own character logs in. This also stops two clients on different characters replacing each other. |
+| A8 | Entering a treasure dungeon counts from any travel or treasure state. When the host leaves the dungeon the state becomes "recording rewards", so Next map works. |
+| A9 | The retry delay resets only after a `welcome`. A full log ends joining with a message. "Stop joining" was added for a session whose host never shares it. |
+| A11 | Relay: only sockets that joined count as connected; refused ones are closed. |
+| A12 | Relay: all waiting in `hello` happens before the checks, so simultaneous joins can't duplicate a player or exceed 8. |
+| A13 | Relay: a place can be claimed by name only after 60 s offline. About 20 new sessions a minute per address (Cloudflare rate limit binding). |
+| A14 | Unexpected errors are logged and the connection is tried again. |
+| A15 | Dashboard hint reworded. |
+| A16 | `CHANGELOG.md` shipped in the plugin, "What's new" window after an update, `/lk changelog`. |
+
+A11–A13 take effect only once the relay is redeployed.
+
+Found while rereading the A7 fix, and fixed: an old set-aside copy could have replaced a finished session's history file; a
+restored session could connect for a moment as the wrong character; a set-aside session stayed hidden behind a local one.
+
+Evidence: 268 C# tests, including the eight-client test against the new relay on this PC; 112 relay tests; typecheck and Release
+build clean. New-session limit on the local relay: 20 of 30 accepted, then 429. A deploy dry run accepts the limit.
+Connection probes on the new relay: 30 of 30 offline records arrived, a 367-event late join, stop sharing and a dead link all fine. The twin
+probe still shows two connections replacing each other: it uses one character twice, below the plugin code that has the A7 check.
+The plugin-side parts of A5, A7 and A8 (Start, character switch, zone change) have no automated test; only the Core parts do.
+
+Still possible:
+- Names aren't verified. Someone with the code can claim a place that has been offline for a minute, and someone who knows a leader's name could register a session for that party.
+- Two game clients on the same settings folder still share one saved-session file, so after a restart only one of them reconnects by itself.
+- The new-session limit is approximate and per Cloudflare location. Cloudflare's page doesn't say whether the free plan includes it; the first deploy will show. The relay also runs without it.
+
 ## 2026-12-31: A1–A4 fixed (released as 0.5.1.0 for testing; relay not redeployed, not tested in game)
 
 | # | Fix |

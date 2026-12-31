@@ -17,7 +17,8 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
 
 ## Transport
 
-- `POST /v1/sessions` with `{"name": "Map night"}` → `{"code": "K7QX2MPA", "sessionId": "<guid>"}`.
+- `POST /v1/sessions` with `{"name": "Map night"}` → `{"code": "K7QX2MPA", "sessionId": "<guid>"}`. About 20 per minute and
+  address, then `429` (the address is only used as the counter's key).
 - `GET /v1/sessions/{code}/ws` with WebSocket upgrade. Every frame is a single JSON object (UTF-8 text), except the
   keep-alive: the client sends the text `ping` and the relay answers `pong` without waking the room.
 - Codes: 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789`. The code is the access secret for the session.
@@ -34,11 +35,11 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
 ```
 - `token` (from an earlier `welcome`) reconnects as the same member; an older socket of that member is closed. Without a
   valid token, a new member is created, unless a member with the same name and world exists: that member is taken over
-  (with a new token) only if it is currently disconnected, otherwise `taken`. A player the host added by hand who joins
+  (with a new token) only if it has been disconnected for at least 60 s, otherwise `taken`. A player the host added by hand who joins
   with LootKitty becomes a member and no longer counts twice.
 - `welcome.reset` is true when the token was not recognised, `lastSeq` is 0, or `lastSeq` is beyond the log (e.g. a
   room that was deleted and recreated).
-- Errors answering a `hello` (`not_found`, `full`, `taken`, `invalid`) end the client's attempt; it does not retry.
+- Errors answering a `hello` (`not_found`, `full`, `taken`, `invalid`, `quota`) end the client's attempt; it does not retry.
 
 `command`:
 ```json

@@ -8,6 +8,8 @@ import { SqlStore } from "./store";
 export interface Env {
   ROOMS: DurableObjectNamespace<SessionRoom>;
   PARTIES: DurableObjectNamespace<PartyDirectoryObject>;
+  /** Sessions created per address and minute. Optional, so the relay also runs without it. */
+  CREATE_LIMIT?: RateLimit;
 }
 
 const json = (body: unknown, status = 200) =>
@@ -18,6 +20,12 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/v1/sessions" && request.method === "POST") {
+      // A brake on runaway clients: each new session costs part of the free plan's daily quota. The address is only the
+      // counter's key; it is not stored.
+      if (env.CREATE_LIMIT) {
+        const { success } = await env.CREATE_LIMIT.limit({ key: request.headers.get("cf-connecting-ip") ?? "unknown" });
+        if (!success) return json({ error: "Too many new sessions; try again in a minute" }, 429);
+      }
       let name = "Map night";
       try {
         const body = (await request.json()) as { name?: unknown };

@@ -68,6 +68,7 @@ public sealed class SyncConnection : IDisposable
     public static readonly TimeSpan DefaultPingInterval = TimeSpan.FromSeconds(30);
     /// <summary>Two missed answers and some slack.</summary>
     public static readonly TimeSpan DefaultSilenceLimit = TimeSpan.FromSeconds(75);
+    private static readonly TimeSpan FirstBackoff = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(30);
 
     private readonly SyncSession session;
@@ -117,7 +118,7 @@ public sealed class SyncConnection : IDisposable
 
     private async Task RunAsync()
     {
-        var backoff = TimeSpan.FromSeconds(1);
+        var backoff = FirstBackoff;
         while (!stop.IsCancellationRequested && !closed)
         {
             var channel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
@@ -129,7 +130,6 @@ public sealed class SyncConnection : IDisposable
                 connectTimeout.CancelAfter(TimeSpan.FromSeconds(15));
                 await transport.ConnectAsync(uri, connectTimeout.Token).ConfigureAwait(false);
                 connected = true;
-                backoff = TimeSpan.FromSeconds(1);
                 outbox = channel;
                 inbound.Enqueue(session.OnConnected);
 
@@ -140,6 +140,8 @@ public sealed class SyncConnection : IDisposable
                     linked.CancelAfter(silenceLimit); // restarted by every frame, including the answer to a ping
                     var text = await transport.ReceiveAsync(linked.Token).ConfigureAwait(false);
                     if (text is null) break;
+                    // Only a relay that lets us in counts as working; connecting and being dropped again must back off.
+                    if (backoff > FirstBackoff && text.Contains("\"type\":\"welcome\"", StringComparison.Ordinal)) backoff = FirstBackoff;
                     inbound.Enqueue(() => session.OnMessage(text));
                 }
                 linked.Cancel();
@@ -153,11 +155,24 @@ public sealed class SyncConnection : IDisposable
             {
                 Disconnected(connected ? ex is OperationCanceledException ? "The connection stopped answering" : ex.Message : "Could not reach the relay: " + ex.Message);
             }
+            catch (Exception ex)
+            {
+                // Anything else must not end reconnecting without a word.
+                log.Add(DebugCategory.Sync, $"Unexpected connection error: {ex.GetType().Name}: {ex.Message}");
+                Disconnected("Unexpected error: " + ex.Message);
+            }
             finally
             {
                 outbox = null;
                 channel.Writer.TryComplete();
-                await transport.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await transport.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    log.Add(DebugCategory.Sync, "Closing the connection failed: " + ex.Message);
+                }
             }
 
             if (stop.IsCancellationRequested || closed) break;
@@ -207,7 +222,7 @@ public sealed class SyncConnection : IDisposable
                 while (reader.TryRead(out var text)) await transport.SendAsync(text, ct).ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException)
+        catch (Exception ex)
         {
             log.Add(DebugCategory.Sync, "Send stopped: " + ex.Message);
             try

@@ -22,11 +22,13 @@ public sealed class SessionRepository
 {
     private readonly string currentPath;
     private readonly string historyDir;
+    private readonly string parkedDir;
 
     public SessionRepository(string configDirectory)
     {
         currentPath = Path.Combine(configDirectory, "current-session.json");
         historyDir = Path.Combine(configDirectory, "history");
+        parkedDir = Path.Combine(configDirectory, "parked");
     }
 
     // Schema 1 is the first version: no migrations yet. Add entries here as SessionData changes.
@@ -45,12 +47,47 @@ public sealed class SessionRepository
         if (File.Exists(currentPath)) File.Delete(currentPath);
     }
 
+    /// <summary>
+    /// Sets the active session aside for the character it belongs to (another character logged in, or another game client
+    /// uses the same settings folder). <see cref="TakeParked"/> brings it back.
+    /// </summary>
+    public void Park(SessionData data, string characterKey)
+    {
+        JsonFileStore.Save(ParkedPath(characterKey), data);
+        ClearCurrent();
+    }
+
+    /// <summary>The session set aside for this character, if any; it is the caller's from then on.</summary>
+    public SessionData? TakeParked(string characterKey)
+    {
+        var path = ParkedPath(characterKey);
+        if (!File.Exists(path)) return null;
+        var data = JsonFileStore.Load<SessionData?>(path, SessionData.CurrentSchema, Migrations, () => null).Value;
+        if (data is null) return null;
+        SaveCurrent(data);
+        File.Delete(path);
+        return data;
+    }
+
+    /// <summary>An older copy of a finished session must not come back later and replace its history file.</summary>
+    private void DropParked(Guid sessionId)
+    {
+        if (!Directory.Exists(parkedDir)) return;
+        foreach (var file in Directory.EnumerateFiles(parkedDir, "*.json").ToList())
+            if (JsonFileStore.Load<SessionData?>(file, SessionData.CurrentSchema, Migrations, () => null).Value?.SessionId == sessionId) File.Delete(file);
+    }
+
+    /// <summary>File names can't hold every character name, so they are hashed.</summary>
+    private string ParkedPath(string characterKey) => Path.Combine(parkedDir,
+        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(characterKey)))[..24] + ".json");
+
     /// <summary>Moves a finished session into history and clears the active-session file.</summary>
     public string Archive(SessionData data)
     {
         var path = Path.Combine(historyDir, $"{data.StartedUtc:yyyyMMdd-HHmmss}_{data.SessionId:N}.json");
         JsonFileStore.Save(path, data);
         ClearCurrent();
+        DropParked(data.SessionId);
         return path;
     }
 
