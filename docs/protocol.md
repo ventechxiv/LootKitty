@@ -21,7 +21,9 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
 - `GET /v1/sessions/{code}/ws` with WebSocket upgrade. Every frame is a single JSON object (UTF-8 text), except the
   keep-alive: the client sends the text `ping` and the relay answers `pong` without waking the room.
 - Codes: 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789`. The code is the access secret for the session.
-- Limits: frames ≤ 16 KiB (`session.import` ≤ 64 KiB); ≤ 20 commands per 10 s per connection; ≤ 8 players per
+  Clients ping every 30 s and reconnect when no frame at all arrived for 75 s.
+- Limits: frames ≤ 16 KiB (`session.import` ≤ 64 KiB); ≤ 20 commands per 10 s per connection (`rate_limited`: the
+  command was not refused; the client keeps it, paces itself to 18 per 11 s and sends it again); ≤ 8 players per
   session, counting players added by hand; rooms are deleted after 12 h without activity.
 
 ## Client → relay
@@ -57,6 +59,7 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
 
 - `welcome`: `{ "type": "welcome", "memberId", "token", "hostId", "session": { "sessionId", "name", "createdUtc" }, "members": [Member], "reset": bool, "events": [Event] }`.
   `events` holds every event after the client's `lastSeq`. If `reset` is true, the client discards its copy and rebuilds from `events`, which then contains the full log.
+  At most 128 KiB of events are in the `welcome`; the rest follow at once, in order, as normal `event` frames.
 - `event`: `{ "type": "event", "seq": 42, "commandId": "<guid or null>", "actor": "<memberId or 'relay'>", "op": "...", "args": { ... }, "utc": "2026-12-06T21:00:00.000Z" }`
 - `presence`: `{ "type": "presence", "hostId", "members": [Member] }`, where Member is `{ "memberId", "name", "world", "connected", "joinedUtc" }`. Presence is not stored and carries no `seq`.
 - `status`: `{ "type": "status", "memberId", "status": Status, "utc" }`, another member's travel status. Not stored in the log, no `seq`.

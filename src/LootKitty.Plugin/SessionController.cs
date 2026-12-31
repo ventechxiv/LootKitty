@@ -62,6 +62,7 @@ internal sealed class SessionController : IDisposable
     public void Dispose()
     {
         framework.Update -= OnUpdate;
+        if (saveDueUtc is not null) Save();
         connection?.Dispose();
     }
 
@@ -72,6 +73,7 @@ internal sealed class SessionController : IDisposable
         while (onFramework.TryDequeue(out var a)) a();
         if (wantConnection && connection is null && Sync is not null && playerState.IsLoaded) Connect();
         connection?.Pump();
+        if (saveDueUtc is { } due && DateTime.UtcNow >= due) Save();
         if (Sync is null) return;
         if (Sync.Data.State == SessionState.SessionCompleted) FinishMultiplayer("The host ended the session.");
         else if (Sync.Status == SyncStatus.Closed) FinishMultiplayer(Sync.CloseReason ?? "Left the multiplayer session.");
@@ -92,7 +94,12 @@ internal sealed class SessionController : IDisposable
         if (r.Value.Sync is not null)
         {
             AttachSync(new SyncSession(r.Value, LocalName, WorldName, TimeProvider.System, log), connect: settings.MultiplayerConsent);
-            if (!settings.MultiplayerConsent) LastMessage = "Multiplayer session paused: allow multiplayer in Settings to reconnect.";
+            if (!settings.MultiplayerConsent)
+            {
+                // Sharing was turned off: go on locally.
+                ContinueLocally();
+                return;
+            }
         }
         else
         {
@@ -221,18 +228,42 @@ internal sealed class SessionController : IDisposable
         Save();
     }
 
-    /// <summary>Starts or stops the connection when the consent setting changes.</summary>
+    /// <summary>Starts the connection when multiplayer is allowed; when it is turned off, the session goes on on this PC only.</summary>
     public void OnConsentChanged()
     {
         if (Sync is null) return;
         if (settings.MultiplayerConsent && connection is null) Connect();
-        else if (!settings.MultiplayerConsent && connection is not null)
+        else if (!settings.MultiplayerConsent) ContinueLocally();
+    }
+
+    /// <summary>Leaves the relay session and turns this PC's copy into a normal local session.</summary>
+    private void ContinueLocally()
+    {
+        var sync = Sync!;
+        sync.Changed -= SaveSoon;
+        var data = sync.StopSharing();
+        wantConnection = false;
+        connection?.Dispose(); // sends the leave first
+        connection = null;
+        saveDueUtc = null;
+        Sync = null;
+        Actions = null;
+        if (data is null)
         {
-            wantConnection = false;
-            connection.Dispose();
-            connection = null;
-            Sync.OnDisconnected("Multiplayer turned off in Settings");
+            repository.ClearCurrent();
+            LastMessage = "Multiplayer is off. The session hadn't been shared with you yet, so there is nothing to continue.";
+            return;
         }
+        if (data.State == SessionState.SessionCompleted)
+        {
+            Archive(data);
+            repository.ClearCurrent();
+            LastMessage = "Multiplayer is off and the session is ended.";
+            return;
+        }
+        AttachLocal(new SessionEngine(data, origin, TimeProvider.System, log));
+        Save();
+        LastMessage = "Multiplayer is off. Your session continues on this PC only; to rejoin the party, end it and join with the code.";
     }
 
     private bool CanGoOnline(out Uri baseUri)
@@ -266,7 +297,7 @@ internal sealed class SessionController : IDisposable
     {
         Sync = sync;
         Actions = new SyncedSessionActions(sync);
-        sync.Changed += Save;
+        sync.Changed += SaveSoon;
         sync.Notice += m => LastMessage = m;
         if (connect) Connect();
     }
@@ -287,7 +318,8 @@ internal sealed class SessionController : IDisposable
         wantConnection = false;
         connection?.Dispose();
         connection = null;
-        sync.Changed -= Save;
+        sync.Changed -= SaveSoon;
+        saveDueUtc = null;
         Sync = null;
         Actions = null;
         if (sync.Data.Sync is { } info) info.Token = null; // the reconnect secret has no use in history
@@ -318,8 +350,17 @@ internal sealed class SessionController : IDisposable
         }
     }
 
+    private DateTime? saveDueUtc;
+
+    /// <summary>
+    /// Relay events can arrive by the hundred (joining a long session), so they are saved together, at most once a second.
+    /// Anything lost in a crash comes again from the relay.
+    /// </summary>
+    private void SaveSoon() => saveDueUtc ??= DateTime.UtcNow + TimeSpan.FromSeconds(1);
+
     private void Save()
     {
+        saveDueUtc = null;
         if (Engine is null) return;
         try
         {

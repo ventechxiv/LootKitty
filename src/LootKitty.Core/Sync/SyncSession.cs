@@ -33,7 +33,21 @@ public sealed class SyncSession
 
     private readonly TimeProvider time;
     private readonly DebugLog log;
-    private readonly List<(string CommandId, string Frame)> pending = [];
+    /// <summary>The relay accepts 20 commands per 10 s and connection; stay a little below it (network delays bunch frames up).</summary>
+    public const int MaxCommandsPerWindow = 18;
+    public static readonly TimeSpan CommandWindow = TimeSpan.FromSeconds(11);
+
+    private sealed class PendingCommand(string commandId, string op, string frame)
+    {
+        public string CommandId { get; } = commandId;
+        public string Op { get; } = op;
+        public string Frame { get; } = frame;
+        public bool Sent { get; set; }
+    }
+
+    private readonly List<PendingCommand> pending = [];
+    private readonly Queue<DateTimeOffset> sentTimes = new();
+    private DateTimeOffset holdUntil = DateTimeOffset.MinValue;
     private readonly SortedDictionary<long, ProtocolEvent> buffered = [];
     private long resyncRequestedAt = -1;
     private bool leaving;
@@ -188,10 +202,79 @@ public sealed class SyncSession
             ["op"] = op,
             ["args"] = args,
         });
-        pending.Add((commandId, frame));
+        var command = new PendingCommand(commandId, op, frame);
+        // The relay refuses everything else until the host's session has been shared.
+        if (op == Ops.SessionImport) pending.Insert(0, command);
+        else pending.Add(command);
         if (op == Ops.MemberLeave) leaving = true;
-        if (Status == SyncStatus.Online) Outgoing?.Invoke(frame);
+        Flush();
         return OperationResult.Success(Status == SyncStatus.Online ? "" : "Offline: will be sent when reconnected");
+    }
+
+    /// <summary>Call regularly (the connection's Pump does): sends commands that had to wait for the relay's rate limit.</summary>
+    public void Tick() => Flush();
+
+    /// <summary>Sends waiting commands in order, no faster than the relay accepts them.</summary>
+    private void Flush()
+    {
+        if (Status != SyncStatus.Online) return;
+        var now = time.GetUtcNow();
+        if (now < holdUntil) return;
+        while (sentTimes.Count > 0 && now - sentTimes.Peek() >= CommandWindow) sentTimes.Dequeue();
+        foreach (var c in pending.Where(p => !p.Sent).ToList())
+        {
+            if (sentTimes.Count >= MaxCommandsPerWindow) return;
+            sentTimes.Enqueue(now);
+            c.Sent = true;
+            Outgoing?.Invoke(c.Frame);
+        }
+    }
+
+    /// <summary>
+    /// The player stopped sharing: leaves the relay session (if connected) and returns the session as a local one that goes
+    /// on on this PC, including changes that were still waiting to be sent. Null if there is nothing to go on with (the
+    /// host hadn't shared the session yet). This object is closed afterwards.
+    /// </summary>
+    public SessionData? StopSharing()
+    {
+        if (Status == SyncStatus.Online)
+            Write(new JsonObject
+            {
+                ["v"] = ProtocolJson.Version, ["type"] = "command", ["commandId"] = Guid.NewGuid().ToString(), ["op"] = Ops.MemberLeave,
+                ["args"] = new JsonObject { ["memberId"] = MemberId },
+            });
+
+        var me = Data.Participants.FirstOrDefault(p => MemberId is not null && p.MemberId == MemberId)?.Key ?? $"{Name}@{World}";
+        if (!Data.Imported && importOnWelcome is { } start) Engine.Import(start, me);
+        foreach (var c in pending.ToList())
+        {
+            if (c.Op == Ops.MemberLeave) continue;
+            var args = JsonNode.Parse(c.Frame)!["args"] as JsonObject ?? [];
+            var r = SessionOps.Apply(Engine, Clock, new ProtocolEvent(Info.LastSeq, c.CommandId, MemberId ?? me, c.Op, args, time.GetUtcNow()), MemberId);
+            if (!r.Ok) log.Add(DebugCategory.Sync, $"Waiting {c.Op} not applied: {r.Message}");
+        }
+        if (leaving && Data.Imported) Engine.End(me);
+        pending.Clear();
+        importOnWelcome = null;
+        Status = SyncStatus.Closed;
+        CloseReason = "Sharing turned off";
+        log.Add(DebugCategory.Sync, "Sharing turned off; the session goes on on this PC");
+        if (!Data.Imported) return null;
+
+        var d = Data;
+        foreach (var p in d.Participants)
+        {
+            p.MemberId = null;
+            p.IsLocalPlayer = p.Key == me;
+        }
+        d.Loot.AddRange(d.PrivateLoot.Where(x => d.Loot.All(y => y.Id != x.Id)).ToList());
+        d.Expenses.AddRange(d.PrivateExpenses.Where(x => d.Expenses.All(y => y.Id != x.Id)).ToList());
+        d.PrivateLoot = [];
+        d.PrivateExpenses = [];
+        d.HostMemberId = null;
+        d.Imported = false;
+        d.Sync = null;
+        return d;
     }
 
     /// <summary>Sends the local player's travel status. Not queued: a status only matters now.</summary>
@@ -243,15 +326,18 @@ public sealed class SyncSession
         Drain();
         log.Add(DebugCategory.Sync, $"Welcome as {Info.MemberId}, at seq {Info.LastSeq}, host {Data.HostMemberId}");
 
-        var resend = pending.ToList();
-        if (!Data.Imported && IsHost)
+        // A new connection: nothing sent on the old one is certain to have arrived (the relay ignores repeats).
+        foreach (var c in pending) c.Sent = false;
+        sentTimes.Clear();
+        holdUntil = DateTimeOffset.MinValue;
+        if (!Data.Imported && IsHost && pending.All(p => p.Op != Ops.SessionImport))
         {
             var snapshot = importOnWelcome ?? SessionSnapshot.From(new SessionData { SessionId = Data.SessionId, Name = Data.Name, StartedUtc = Data.StartedUtc, State = SessionState.Preparing });
             // Players with LootKitty join as members; only the host's hand-added players come from the snapshot.
             Send(Ops.SessionImport, new JsonObject { ["snapshot"] = ProtocolJson.ToNode(snapshot) });
         }
         importOnWelcome = null;
-        foreach (var (_, frame) in resend) Outgoing?.Invoke(frame);
+        Flush();
         Changed?.Invoke();
     }
 
@@ -347,6 +433,16 @@ public sealed class SyncSession
         var message = o["message"]?.GetValue<string>() ?? code;
         var commandId = o["commandId"]?.GetValue<string>();
         log.Add(DebugCategory.Sync, $"Relay error {code}: {message}");
+        if (commandId is not null && code == "rate_limited")
+        {
+            // Too fast, not refused: keep it and try again once the relay's window has passed.
+            if (pending.FirstOrDefault(p => p.CommandId == commandId) is { } limited)
+            {
+                limited.Sent = false;
+                holdUntil = time.GetUtcNow() + CommandWindow;
+            }
+            return;
+        }
         if (commandId is not null) pending.RemoveAll(p => p.CommandId == commandId);
 
         if (Status == SyncStatus.Joining && code is "not_found" or "full" or "taken" or "invalid")

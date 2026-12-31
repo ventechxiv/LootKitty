@@ -2,7 +2,7 @@
 
 *Find treasure. Make gil. Blame the kitty.*
 
-A Dalamud plugin for treasure map nights with your party. **Testing build (0.5.0.0)**: expect rough edges, and please
+A Dalamud plugin for treasure map nights with your party. **Testing build (0.5.1.0)**: expect rough edges, and please
 report what you find.
 
 ## Install (testers)

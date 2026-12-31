@@ -311,5 +311,18 @@ Owner's request: in a party, starting a session should just be multiplayer, with
 - The overlay is one window; it doesn't split into separate travel/vote widgets.
 - Multiplayer testing with 8 real players hasn't happened; the 8-client end-to-end test covers the relay.
 
+## Fixed: relay used up the free plan (2026-12-07)
+- Redeployed 2026-12-07 (loot ops live). Right after, creating sessions failed with 500: the relay log said "Exceeded allowed volume of requests in Durable Objects free tier" (100,000 a day, resets 00:00 UTC).
+- Cause: in a room everybody had left, the host-migration alarm found nobody to hand over to and rescheduled itself every second until the 12 h idle clean-up (about 43,000 alarms per abandoned room). A room idle for 12 h with someone still connected did the same.
+- Fix (relay/src/room.ts nextAlarm): host migration is only scheduled while someone is connected to take over; idle-but-connected rooms check hourly. 3 new relay tests (107 pass); typecheck clean; deployed 2026-12-07. Leftover rooms fix themselves at their next alarm.
+- Multiplayer works again once the daily allowance resets (00:00 UTC). Then rerun the end-to-end test against the live relay.
+
+- Done 2026-12-31: end-to-end test passed against the live relay.
+
+## Audit fixes A1–A4 (released as 0.5.1.0 for testing 2026-12-31, see docs/AUDIT.md)
+Long sessions can be joined, stop sharing continues locally, no lost changes after a reconnect, dead connections are replaced.
+
 ## Pending
-- Relay redeploy still needed for shared loot (Phase 6).
+- Redeploy the relay (owner), so players still on 0.5.0.0 can join long sessions.
+- In-game check of the fixes: stop sharing mid-session, then add a map and end the session; pull the network cable for two minutes and see it reconnect.
+- Audit findings A5–A9 and A11–A16.

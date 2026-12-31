@@ -45,6 +45,10 @@ internal sealed class FakeRelay
     public Dictionary<string, string> MapOwners { get; } = [];
     public List<string> ManualPlayers { get; } = [];
     public bool Imported { get; set; }
+    /// <summary>Like the relay's MAX_WELCOME_EVENTS, but counted in events.</summary>
+    public int WelcomeEvents { get; set; } = int.MaxValue;
+    /// <summary>On: 20 commands per 10 s and connection, like the real relay.</summary>
+    public bool RateLimit { get; set; }
     public long Seq => log.Count;
     public IReadOnlyList<JsonObject> Log => log;
 
@@ -193,7 +197,8 @@ internal sealed class FakeRelay
         link.MemberId = member.Id;
 
         var reset = !known || lastSeq <= 0 || lastSeq > Seq;
-        var events = new JsonArray(log.Where(e => reset || e["seq"]!.GetValue<long>() > lastSeq).Select(e => (JsonNode)e.DeepClone()).ToArray());
+        var missed = log.Where(e => reset || e["seq"]!.GetValue<long>() > lastSeq).ToList();
+        var events = new JsonArray(missed.Take(WelcomeEvents).Select(e => (JsonNode)e.DeepClone()).ToArray());
         link.Send(new JsonObject
         {
             ["type"] = "welcome",
@@ -205,6 +210,7 @@ internal sealed class FakeRelay
             ["reset"] = reset,
             ["events"] = events,
         }.ToJsonString());
+        foreach (var e in missed.Skip(WelcomeEvents)) link.Send(e.ToJsonString());
         foreach (var e in newEvents) Broadcast(e, except: link);
         Presence();
     }
@@ -213,7 +219,18 @@ internal sealed class FakeRelay
     {
         if (link.MemberId is not { } actor) return;
         var commandId = o["commandId"]!.GetValue<string>();
-        if (!seenCommands.Add(commandId)) return; // duplicate: already handled
+        if (seenCommands.Contains(commandId)) return; // duplicate: already handled
+        if (RateLimit)
+        {
+            link.CommandTimes.RemoveAll(t => Now - t >= TimeSpan.FromSeconds(10));
+            if (link.CommandTimes.Count >= 20)
+            {
+                link.Send(Error(commandId, "rate_limited", "Too many commands; slow down"));
+                return;
+            }
+            link.CommandTimes.Add(Now);
+        }
+        seenCommands.Add(commandId);
         var op = o["op"]!.GetValue<string>();
         var args = o["args"] as JsonObject ?? [];
         if (Check(actor, op, args) is { } code)
@@ -326,6 +343,7 @@ internal sealed class FakeLink(FakeRelay relay, SimClient client)
     public bool Open { get; private set; } = true;
     public string? MemberId { get; set; }
     public List<string> Inbox { get; } = [];
+    public List<DateTimeOffset> CommandTimes { get; } = [];
 
     public void ToRelay(string frame)
     {

@@ -5,9 +5,12 @@ import { activeMembers, check, cleanStatus, ErrorCode, MAX_PLAYERS, MemberInfo, 
 
 export const MAX_FRAME = 16 * 1024;
 export const MAX_IMPORT_FRAME = 64 * 1024;
+/** Events in one `welcome`, in bytes; the rest of the log follows as `event` frames. Plugin 0.5.0.0 refuses frames over 256 KiB. */
+export const MAX_WELCOME_EVENTS = 128 * 1024;
 export const MAX_EVENTS = 10_000;
 export const HOST_GRACE_MS = 60_000;
 export const IDLE_DELETE_MS = 12 * 60 * 60 * 1000;
+export const IDLE_RECHECK_MS = 60 * 60 * 1000;
 export const RATE_WINDOW_MS = 10_000;
 export const RATE_MAX = 20;
 /** Travel status reports: at most one per this many ms per connection; extra ones are dropped (the next one replaces them anyway). */
@@ -184,12 +187,24 @@ export class Room implements RoomView {
     return this.nextAlarm();
   }
 
+  /**
+   * When the room needs waking: host migration once the host's grace ends (only while someone is connected to take
+   * over: a room everybody left has nobody to hand it to), else the idle clean-up. Every alarm counts against the
+   * free plan's daily Durable Object requests, so this never returns a time that would just repeat every second.
+   */
   nextAlarm(): number | null {
     if (!this.meta) return null;
+    const now = this.env.now();
+    const connected = this.env.connections().length > 0;
     let next = this.meta.lastActivity + IDLE_DELETE_MS;
+    // Idle time is up but someone is still connected: look again in an hour, not every second.
+    if (next <= now && connected) next = now + IDLE_RECHECK_MS;
     const host = this.members.find((m) => m.memberId === this.meta!.hostId);
-    if (host && host.disconnectedUtc !== null && !this.isConnected(host.memberId)) next = Math.min(next, host.disconnectedUtc + HOST_GRACE_MS);
-    return Math.max(next, this.env.now() + 1000);
+    if (host && host.disconnectedUtc !== null && !this.isConnected(host.memberId)) {
+      const graceEnds = host.disconnectedUtc + HOST_GRACE_MS;
+      if (graceEnds > now || connected) next = Math.min(next, graceEnds);
+    }
+    return Math.max(next, now + 1000);
   }
 
   // ---- hello -------------------------------------------------------------------------------------------------------
@@ -262,6 +277,11 @@ export class Room implements RoomView {
     const last = this.store.lastSeq();
     const reset = !known || lastSeq <= 0 || lastSeq > last;
     const events = this.store.eventsAfter(reset ? 0 : lastSeq);
+    let first = 0;
+    for (let bytes = 0; first < events.length; first++) {
+      bytes += new TextEncoder().encode(this.eventFrame(events[first])).length + 1;
+      if (bytes > MAX_WELCOME_EVENTS && first > 0) break;
+    }
     conn.send(JSON.stringify({
       type: "welcome",
       memberId: member.memberId,
@@ -270,8 +290,9 @@ export class Room implements RoomView {
       session: { sessionId: this.meta!.sessionId, name: this.meta!.name, createdUtc: iso(this.meta!.createdUtc) },
       members: this.membersJson(),
       reset,
-      events: events.map((e) => this.eventObject(e)),
+      events: events.slice(0, first).map((e) => this.eventObject(e)),
     }));
+    for (const e of events.slice(first)) conn.send(this.eventFrame(e));
     for (const e of newEvents) this.broadcast(e, conn);
     this.presence();
     // Where everyone else is right now (statuses are not in the log).

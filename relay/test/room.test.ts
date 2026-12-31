@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { Conn, HOST_GRACE_MS, IDLE_DELETE_MS, NUDGE_MIN_MS, Room, StatusRecord } from "../src/room";
+import { Conn, HOST_GRACE_MS, IDLE_DELETE_MS, IDLE_RECHECK_MS, NUDGE_MIN_MS, Room, StatusRecord } from "../src/room";
 import { MemoryStore } from "../src/store";
 
 class FakeConn implements Conn {
@@ -123,6 +123,21 @@ describe("room", () => {
     expect(welcome.events.map((e: any) => e.seq)).toEqual([5]);
   });
 
+  it("splits a long log: a bounded welcome, then the rest in order", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    for (let i = 0; i < 40; i++) {
+      w.now += 11_000;
+      await w.command(host, "state.set", { to: "Traveling", force: false, reason: "x".repeat(10_000) });
+    }
+    const late = await w.connect("Late");
+    const [welcome, ...rest] = late.frames.filter((f) => f.type === "welcome" || f.type === "event");
+    expect(JSON.stringify(welcome).length).toBeLessThan(200 * 1024);
+    expect(rest.length).toBeGreaterThan(0);
+    const seqs = [...welcome.events, ...rest].map((e: any) => e.seq);
+    expect(seqs).toEqual(Array.from({ length: w.store.lastSeq() }, (_, i) => i + 1));
+  });
+
   it("resync resends events after lastSeq", async () => {
     const host = await w.connect("Nyxxie");
     await w.command(host, "session.import", { snapshot: snapshot() });
@@ -197,6 +212,47 @@ describe("room", () => {
     expect(w.room.imported).toBe(true);
     await w.connect("Lily");
     expect(w.room.members.map((m) => m.memberId)).toEqual(["m1", "m2", "m3"]);
+  });
+
+  it("a room everybody left doesn't wake every second (free-plan request budget)", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    const zoey = await w.connect("Zoey");
+    host.close();
+    zoey.close();
+    w.now += HOST_GRACE_MS;
+    let wakes = 0;
+    for (let next = w.room.alarm(); next !== null && wakes < 1000; next = w.room.alarm()) {
+      wakes++;
+      expect(next - w.now).toBeGreaterThan(60_000);
+      w.now = next;
+    }
+    expect(wakes).toBeLessThan(5); // straight to the idle clean-up, then deleted
+    expect(w.store.meta).toBeNull();
+  });
+
+  it("after the grace, a member who comes back gets the host at the next wake", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    const zoey = await w.connect("Zoey");
+    host.close();
+    zoey.close();
+    w.now += HOST_GRACE_MS * 5;
+    w.room.alarm();
+    const back = await w.connect("Zoey", { token: "token-2" });
+    const next = w.room.nextAlarm()!;
+    expect(next - w.now).toBeLessThanOrEqual(1000);
+    w.now = next;
+    w.room.alarm();
+    expect(w.room.hostId).toBe("m2");
+    expect(back.open).toBe(true);
+  });
+
+  it("idle but still connected: checks hourly, not every second", async () => {
+    const host = await w.connect("Nyxxie");
+    w.now += IDLE_DELETE_MS + 1;
+    expect(w.room.alarm()! - w.now).toBeGreaterThanOrEqual(IDLE_RECHECK_MS);
+    expect(host.open).toBe(true);
   });
 
   it("deletes the room after 12 h idle with nobody connected", async () => {

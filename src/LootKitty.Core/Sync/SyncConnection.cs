@@ -17,7 +17,9 @@ public interface ITransport : IAsyncDisposable
 
 public sealed class WebSocketTransport : ITransport
 {
-    private const int MaxFrame = 256 * 1024;
+    // Only a guard against a broken server. A relay from before 2026-12-31 sends a session's whole log in one frame (up to
+    // 10,000 events, a few MB); newer ones split it.
+    private const int MaxFrame = 16 * 1024 * 1024;
     private readonly ClientWebSocket socket = new();
 
     public Task ConnectAsync(Uri uri, CancellationToken ct) => socket.ConnectAsync(uri, ct);
@@ -58,26 +60,32 @@ public sealed class WebSocketTransport : ITransport
 
 /// <summary>
 /// Keeps a <see cref="SyncSession"/> connected: connects, reconnects with backoff (1 s doubling to 30 s), pings every
-/// 30 s. Network I/O runs in the background; everything that touches the session is queued and run by <see cref="Pump"/>,
+/// 30 s and reconnects if nothing at all arrives for 75 s (a dead link otherwise looks connected). Network I/O runs in the background; everything that touches the session is queued and run by <see cref="Pump"/>,
 /// which the plugin calls on the framework thread.
 /// </summary>
 public sealed class SyncConnection : IDisposable
 {
-    private static readonly TimeSpan PingInterval = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultPingInterval = TimeSpan.FromSeconds(30);
+    /// <summary>Two missed answers and some slack.</summary>
+    public static readonly TimeSpan DefaultSilenceLimit = TimeSpan.FromSeconds(75);
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(30);
 
     private readonly SyncSession session;
     private readonly Uri uri;
     private readonly Func<ITransport> transportFactory;
     private readonly DebugLog log;
+    private readonly TimeSpan pingInterval;
+    private readonly TimeSpan silenceLimit;
     private readonly CancellationTokenSource stop = new();
     private readonly ConcurrentQueue<Action> inbound = new();
     private volatile Channel<string>? outbox;
     private volatile bool closed;
     private Task? loop;
 
-    public SyncConnection(SyncSession session, Uri uri, Func<ITransport> transportFactory, DebugLog log)
+    public SyncConnection(SyncSession session, Uri uri, Func<ITransport> transportFactory, DebugLog log, TimeSpan? pingInterval = null, TimeSpan? silenceLimit = null)
     {
+        this.pingInterval = pingInterval ?? DefaultPingInterval;
+        this.silenceLimit = silenceLimit ?? DefaultSilenceLimit;
         this.session = session;
         this.uri = uri;
         this.transportFactory = transportFactory;
@@ -93,6 +101,7 @@ public sealed class SyncConnection : IDisposable
     public void Pump()
     {
         while (inbound.TryDequeue(out var action)) action();
+        session.Tick();
         if (session.Status == SyncStatus.Closed) closed = true;
     }
 
@@ -125,9 +134,10 @@ public sealed class SyncConnection : IDisposable
                 inbound.Enqueue(session.OnConnected);
 
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-                var sender = SendLoopAsync(transport, channel.Reader, linked.Token);
+                var sender = SendLoopAsync(transport, channel.Reader, linked);
                 while (true)
                 {
+                    linked.CancelAfter(silenceLimit); // restarted by every frame, including the answer to a ping
                     var text = await transport.ReceiveAsync(linked.Token).ConfigureAwait(false);
                     if (text is null) break;
                     inbound.Enqueue(() => session.OnMessage(text));
@@ -141,7 +151,7 @@ public sealed class SyncConnection : IDisposable
             }
             catch (Exception ex) when (ex is WebSocketException or IOException or OperationCanceledException or HttpRequestException or ChannelClosedException)
             {
-                Disconnected(connected ? ex.Message : "Could not reach the relay: " + ex.Message);
+                Disconnected(connected ? ex is OperationCanceledException ? "The connection stopped answering" : ex.Message : "Could not reach the relay: " + ex.Message);
             }
             finally
             {
@@ -165,13 +175,24 @@ public sealed class SyncConnection : IDisposable
 
     private void Disconnected(string reason) => inbound.Enqueue(() => session.OnDisconnected(reason));
 
-    private async Task SendLoopAsync(ITransport transport, ChannelReader<string> reader, CancellationToken ct)
+    /// <summary>Sends queued frames and the pings. A failed send cancels <paramref name="link"/>, so the connection is made again.</summary>
+    private async Task SendLoopAsync(ITransport transport, ChannelReader<string> reader, CancellationTokenSource link)
     {
+        var ct = link.Token;
         try
         {
+            var nextPing = Environment.TickCount64 + (long)pingInterval.TotalMilliseconds;
             while (true)
             {
-                using var ping = new CancellationTokenSource(PingInterval);
+                // On a fixed beat, also while sending: other frames get no answer, so only pings show the link is alive.
+                var untilPing = nextPing - Environment.TickCount64;
+                if (untilPing <= 0)
+                {
+                    await transport.SendAsync("ping", ct).ConfigureAwait(false);
+                    nextPing = Environment.TickCount64 + (long)pingInterval.TotalMilliseconds;
+                    continue;
+                }
+                using var ping = new CancellationTokenSource(TimeSpan.FromMilliseconds(untilPing));
                 using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct, ping.Token);
                 bool more;
                 try
@@ -180,8 +201,7 @@ public sealed class SyncConnection : IDisposable
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
-                    await transport.SendAsync("ping", ct).ConfigureAwait(false);
-                    continue;
+                    continue; // time to ping
                 }
                 if (!more) return; // completed: Dispose after flushing
                 while (reader.TryRead(out var text)) await transport.SendAsync(text, ct).ConfigureAwait(false);
@@ -190,6 +210,14 @@ public sealed class SyncConnection : IDisposable
         catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException)
         {
             log.Add(DebugCategory.Sync, "Send stopped: " + ex.Message);
+            try
+            {
+                link.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The connection ended already.
+            }
         }
     }
 }

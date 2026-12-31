@@ -124,6 +124,7 @@ internal sealed class SimNetwork
     {
         Clock.Advance(t);
         Relay.Tick();
+        foreach (var c in Clients) c.Session.Tick();
         Settle();
     }
 }
