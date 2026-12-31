@@ -332,5 +332,4 @@ In-game checks:
 4. `/lk changelog` lists every version.
 
 ## Pending
-- Redeploy the relay (owner): long sessions for players still on 0.5.0.0, and A11–A13.
 - In-game check of the fixes: stop sharing mid-session, then add a map and end the session; pull the network cable for two minutes and see it reconnect.

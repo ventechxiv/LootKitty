@@ -16,7 +16,7 @@
 | A15 | Dashboard hint reworded. |
 | A16 | `CHANGELOG.md` shipped in the plugin, "What's new" window after an update, `/lk changelog`. |
 
-A11–A13 take effect only once the relay is redeployed.
+Relay deployed 2026-12-31 (A11–A13 and the A1 split log). The eight-client test passed against it afterwards.
 
 Found while rereading the A7 fix, and fixed: an old set-aside copy could have replaced a finished session's history file; a
 restored session could connect for a moment as the wrong character; a set-aside session stayed hidden behind a local one.
@@ -30,9 +30,9 @@ The plugin-side parts of A5, A7 and A8 (Start, character switch, zone change) ha
 Still possible:
 - Names aren't verified. Someone with the code can claim a place that has been offline for a minute, and someone who knows a leader's name could register a session for that party.
 - Two game clients on the same settings folder still share one saved-session file, so after a restart only one of them reconnects by itself.
-- The new-session limit is approximate and per Cloudflare location. Cloudflare's page doesn't say whether the free plan includes it; the first deploy will show. The relay also runs without it.
+- The new-session limit is approximate and per Cloudflare location. The free plan accepted it at deploy; that it refuses extra sessions was seen on the local relay only.
 
-## 2026-12-31: A1–A4 fixed (released as 0.5.1.0 for testing; relay not redeployed, not tested in game)
+## 2026-12-31: A1–A4 fixed (released as 0.5.1.0 for testing; relay deployed later that day, not tested in game)
 
 | # | Fix |
 |---|---|
