@@ -117,6 +117,7 @@ public sealed class SessionEngine
         if (entry.Id == Data.CurrentEntryId && SessionStateRules.IsInsideTreasureContent(Data.State))
             return OperationResult.Fail("That map is being run right now");
         Data.Queue.Remove(entry);
+        Data.RemovedMapIds.Add(id);
         if (Data.CurrentEntryId == id) SetCurrent(null, "Current map removed", actor);
         Record(SessionEventKind.MapRemoved, actor, id.ToString());
         RefreshUpNext();
@@ -156,6 +157,7 @@ public sealed class SessionEngine
         if (status is MapStatus.Traveling or MapStatus.AtLocation or MapStatus.InCombat) entry.StartedUtc ??= now;
         if (status is MapStatus.Completed or MapStatus.Skipped) entry.CompletedUtc = now;
         if (status == MapStatus.PortalOpened) entry.Portal = PortalOutcome.PortalOpened;
+        else if (status < MapStatus.PortalOpened && entry.Status >= MapStatus.PortalOpened) entry.Portal = PortalOutcome.Unknown; // set back: that portal was a mistake
         Record(SessionEventKind.MapStatusChanged, actor, $"{id}: {entry.Status}->{status}");
         entry.Status = status;
         RefreshUpNext();
@@ -298,6 +300,8 @@ public sealed class SessionEngine
         var p = Data.Participants.FirstOrDefault(x => x.MemberId == memberId);
         if (p is null) return OperationResult.Fail("Not in the session");
         Data.Participants.Remove(p);
+        var former = new SnapshotParticipant(p.Name, p.World);
+        if (!Data.FormerMembers.Contains(former)) Data.FormerMembers.Add(former);
         Record(SessionEventKind.MemberLeft, actor, p.Key);
         RefreshUpNext();
         return OperationResult.Success();
@@ -337,9 +341,11 @@ public sealed class SessionEngine
             ordered.Add(member ?? new Participant { Name = sp.Name, World = sp.World, HasPlugin = false, JoinedUtc = clock.GetUtcNow() });
         }
         ordered.AddRange(members.Where(m => !ordered.Contains(m)));
-        Data.Participants = ordered.Take(8).ToList();
+        // Too many: players with LootKitty are really here, so hand-added ones give way (the relay counts the same way).
+        var places = Math.Max(0, 8 - members.Count);
+        Data.Participants = ordered.Where(p => p.MemberId is not null || places-- > 0).ToList();
         Data.Imported = true;
-        Record(SessionEventKind.SessionImported, actor, $"{s.Name}: {s.Queue.Count} maps, {ordered.Count} players");
+        Record(SessionEventKind.SessionImported, actor, $"{s.Name}: {s.Queue.Count} maps, {Data.Participants.Count} players");
         RefreshUpNext();
         return OperationResult.Success();
     }

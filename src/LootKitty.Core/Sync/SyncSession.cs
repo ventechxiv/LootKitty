@@ -37,8 +37,12 @@ public sealed class SyncSession
     public const int MaxCommandsPerWindow = 18;
     public static readonly TimeSpan CommandWindow = TimeSpan.FromSeconds(11);
 
-    private sealed class PendingCommand(string commandId, string op, string frame)
+    /// <summary>The relay takes 64 KiB for the whole frame.</summary>
+    private const int MaxImportBytes = 60 * 1024;
+
+    private sealed class PendingCommand(string commandId, string op, string frame, DateTimeOffset? utc)
     {
+        public DateTimeOffset? Utc { get; } = utc;
         public string CommandId { get; } = commandId;
         public string Op { get; } = op;
         public string Frame { get; } = frame;
@@ -51,7 +55,6 @@ public sealed class SyncSession
     private readonly SortedDictionary<long, ProtocolEvent> buffered = [];
     private long resyncRequestedAt = -1;
     private bool leaving;
-    private SessionSnapshot? importOnWelcome;
     private List<SyncMember> members = [];
     private readonly Dictionary<string, (StatusReport Report, DateTimeOffset ReceivedUtc)> statuses = new(StringComparer.Ordinal);
 
@@ -64,9 +67,191 @@ public sealed class SyncSession
         World = world;
         this.time = time;
         this.log = log;
-        this.importOnWelcome = importOnWelcome;
+        data.Sync.Import = importOnWelcome ?? data.Sync.Import;
         Clock = new SyncClock(time);
         Engine = new SessionEngine(data, "relay-client", Clock, log);
+        Engine.Changed += OnEngineChanged;
+        // Changes that were still waiting when the plugin was last unloaded.
+        foreach (var c in data.Sync.Pending) pending.Add(new PendingCommand(c.CommandId, c.Op, c.Frame, c.Utc));
+        leaving = pending.Any(c => c.Op == Ops.MemberLeave);
+    }
+
+    /// <summary>Also for what never goes through the relay (loot kept on this PC), so that is saved too.</summary>
+    private void OnEngineChanged() => Changed?.Invoke();
+
+    private void PendingChanged() => Info.Pending = pending.Select(c => new SavedCommand(c.CommandId, c.Op, c.Frame, c.Utc)).ToList();
+
+    /// <summary>Host: the session hasn't reached the relay yet, so this PC has the only copy.</summary>
+    public bool HasUnsharedSession => !Data.Imported && (Info.Import is not null || pending.Any(p => p.Op == Ops.SessionImport));
+
+    // ---- The session with what is still on its way -----------------------------------------------------------------
+
+    private static bool IsRecord(string op) => op is Ops.LootAdd or Ops.LootUpdate or Ops.ExpenseAdd or Ops.ExpenseUpdate;
+
+    private OperationResult ApplyWaiting(SessionEngine engine, SyncClock clock, PendingCommand c) =>
+        SessionOps.Apply(engine, clock, new ProtocolEvent(Info.LastSeq, c.CommandId, MemberId ?? OwnerKey ?? Name, c.Op, Args(c), c.Utc ?? Info.LastEventUtc ?? time.GetUtcNow()), MemberId);
+
+    private (SessionEngine From, long Seq, string Waiting, SessionEngine Engine)? expected;
+
+    /// <summary>
+    /// The session as it will be once our waiting changes arrive; the same as <see cref="Engine"/> when nothing waits.
+    /// What happens in the game goes on while the relay can't be reached, so whoever records it has to know that Next map
+    /// was pressed already, or that this door has its result. For reading only, without the history of events and loot.
+    /// </summary>
+    public SessionEngine Expected()
+    {
+        var waiting = pending.Where(c => !IsRecord(c.Op) && c.Op != Ops.MemberLeave).ToList();
+        if (waiting.Count == 0 || !Data.Imported)
+        {
+            expected = null;
+            return Engine;
+        }
+        var ids = string.Join(',', waiting.Select(c => c.CommandId));
+        if (expected is { } known && ReferenceEquals(known.From, Engine) && known.Seq == Info.LastSeq && known.Waiting == ids) return known.Engine;
+        var copy = Copy(Data);
+        var clock = new SyncClock(time);
+        var engine = new SessionEngine(copy, "expected", clock, new DebugLog(time, 10));
+        foreach (var c in waiting) ApplyWaiting(engine, clock, c);
+        expected = (Engine, Info.LastSeq, ids, engine);
+        return engine;
+    }
+
+    private static SessionData Copy(SessionData d)
+    {
+        var json = System.Text.Json.JsonSerializer.SerializeToNode(d, Persistence.JsonFileStore.Options)!.AsObject();
+        foreach (var unused in (string[])[nameof(d.Events), nameof(d.Loot), nameof(d.Expenses), nameof(d.PrivateLoot), nameof(d.PrivateExpenses), nameof(d.LostKittyIncidents), nameof(d.Sync)])
+            json.Remove(unused);
+        return System.Text.Json.JsonSerializer.Deserialize<SessionData>(json, Persistence.JsonFileStore.Options)!;
+    }
+
+    // ---- Loot and costs that weren't sent yet --------------------------------------------------------------------
+
+    private static JsonObject Args(PendingCommand c) => JsonNode.Parse(c.Frame)!["args"] as JsonObject ?? [];
+
+    private static Guid IdOf(PendingCommand c) => Guid.TryParse(Args(c)["id"]?.GetValue<string>(), out var id) ? id : Guid.Empty;
+
+    /// <summary>What commands of this kind that are still on their way are about.</summary>
+    public HashSet<Guid> PendingIds(string op) => pending.Where(c => c.Op == op).Select(IdOf).ToHashSet();
+
+    public bool IsPending(string op, Guid id) => pending.Any(c => c.Op == op && IdOf(c) == id);
+
+    /// <summary>Loot and costs the relay has answered about. One that is still private after that was refused: no use sending it again.</summary>
+    private readonly HashSet<Guid> answered = [];
+    public bool IsAnswered(Guid id) => answered.Contains(id);
+
+    /// <summary>The relay accepted or refused this command.</summary>
+    private bool Answered(string commandId)
+    {
+        if (pending.FirstOrDefault(p => p.CommandId == commandId) is not { } c) return false;
+        if (c.Op is Ops.LootAdd or Ops.ExpenseAdd) answered.Add(IdOf(c));
+        pending.Remove(c);
+        PendingChanged();
+        return true;
+    }
+
+    /// <summary>The last thing done on this PC that the relay may never have seen.</summary>
+    private DateTimeOffset lastOwnUtc;
+
+    /// <summary>"Share my loot" is off: loot and costs that weren't sent yet stay on this PC instead.</summary>
+    public void KeepUnsentPrivate()
+    {
+        // While connected, a sent one is out already. Without a connection nobody knows; if it did arrive, its event replaces the private copy.
+        // Only the player's own: what the host enters for someone without LootKitty is always shared.
+        var held = pending.Where(c => c.Op is Ops.LootAdd or Ops.ExpenseAdd && !(c.Sent && Status == SyncStatus.Online)
+            && Args(c)["player"]?.GetValue<string>() == OwnerKey).ToList();
+        if (held.Count == 0) return;
+        foreach (var c in held)
+        {
+            // The private copy is there already, with any correction (SyncedSessionActions.RecordLoot).
+            pending.Remove(c);
+            var id = IdOf(c);
+            pending.RemoveAll(u => u.Op is Ops.LootUpdate or Ops.ExpenseUpdate && IdOf(u) == id);
+        }
+        PendingChanged();
+        Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// The session is over: corrections that never reached the relay go into this PC's copy, so history has them. (Loot and
+    /// costs themselves have a private copy until the shared one arrives.) Also after leaving, when the player isn't in it.
+    /// </summary>
+    public void KeepUnsentRecords()
+    {
+        lastOwnUtc = pending.Where(c => c.Op != Ops.MemberLeave).Select(c => c.Utc ?? default)
+            .Concat(Data.PrivateLoot.Select(r => r.Utc)).Concat(Data.PrivateExpenses.Select(r => r.Utc)).DefaultIfEmpty().Max();
+        // Left while the relay was out of reach, or it deleted the session meanwhile: nobody else will ever have these, so they count here.
+        if (Engine.IsActive)
+            foreach (var c in pending.Where(c => !IsRecord(c.Op) && c.Op is not (Ops.SessionEnd or Ops.SessionImport or Ops.MemberLeave)).ToList())
+            {
+                var r = ApplyWaiting(Engine, Clock, c);
+                if (!r.Ok) log.Add(DebugCategory.Sync, $"Waiting {c.Op} not applied: {r.Message}");
+            }
+        foreach (var c in pending.Where(c => c.Op is Ops.LootUpdate or Ops.ExpenseUpdate).ToList())
+        {
+            var (id, a) = (IdOf(c), Args(c));
+            if (c.Op == Ops.LootUpdate && Data.Loot.FirstOrDefault(r => r.Id == id) is { } loot)
+                Engine.CorrectLoot(id, a["quantity"]!.GetValue<long>(), a["soldFor"]?.GetValue<long>(), a["removed"]?.GetValue<bool>() ?? false,
+                    Guid.TryParse(a["mapId"]?.GetValue<string>(), out var map) ? map : null, loot.PlayerKey);
+            else if (c.Op == Ops.ExpenseUpdate && Data.Expenses.FirstOrDefault(r => r.Id == id) is { } cost)
+                Engine.CorrectExpense(id, a["amount"]!.GetValue<long>(), a["note"]?.GetValue<string>() ?? "", a["removed"]?.GetValue<bool>() ?? false, cost.PlayerKey);
+        }
+        pending.Clear();
+        PendingChanged();
+    }
+
+    /// <summary>
+    /// Ends this PC's copy. If the relay no longer has the session, it was over some time ago, maybe since yesterday: it
+    /// then ended when something last happened in it (or was done here offline), not now.
+    /// </summary>
+    public void EndCopy(string actor)
+    {
+        try
+        {
+            if (Gone) Clock.Override = lastOwnUtc > (Info.LastEventUtc ?? default) ? lastOwnUtc : Info.LastEventUtc;
+            // Left before the host marked the map just played as done: it counts here too. Theirs wins after rejoining.
+            if (Engine.IsActive && Queue.QueueFollowUp.LastMap(Data) is { } last
+                && Queue.QueueFollowUp.LooksDone(Data, last, Engine.AllLoot.Any(r => r.MapId == last.Id && !r.Removed)))
+                Engine.SetMapStatus(last.Id, Queue.MapStatus.Completed, actor);
+            Engine.End(actor);
+        }
+        finally
+        {
+            Clock.Override = null;
+        }
+    }
+
+    /// <summary>
+    /// A record of ours arrived as it was first sent, but the private copy was corrected since and that correction isn't on
+    /// its way (sharing was turned off in between): send it, or the old version would win.
+    /// </summary>
+    private void SendCorrection(Economy.LootRecord? loot, Economy.ExpenseRecord? cost)
+    {
+        if (loot is not null && Data.Loot.FirstOrDefault(r => r.Id == loot.Id) is { } l && !IsPending(Ops.LootUpdate, loot.Id)
+            && (l.Quantity, l.SoldFor, l.Removed, l.MapId) != (loot.Quantity, loot.SoldFor, loot.Removed, loot.MapId))
+            Send(Ops.LootUpdate, SyncedSessionActions.LootUpdate(loot.Id, loot.Quantity, loot.SoldFor, loot.Removed, loot.MapId));
+        if (cost is not null && Data.Expenses.FirstOrDefault(r => r.Id == cost.Id) is { } x && !IsPending(Ops.ExpenseUpdate, cost.Id)
+            && (x.Amount, x.Note, x.Removed) != (cost.Amount, cost.Note, cost.Removed))
+            Send(Ops.ExpenseUpdate, SyncedSessionActions.ExpenseUpdate(cost.Id, cost.Amount, cost.Note, cost.Removed));
+    }
+
+    // ---- Time ----------------------------------------------------------------------------------------------------
+
+    private TimeSpan? relayOffset;
+    /// <summary>The relay sends presence right after the welcome and the log behind it: from then on events are fresh.</summary>
+    private bool caughtUp;
+
+    /// <summary>
+    /// The relay's time, for countdowns: a PC clock that is off would close a vote too early or too late. Worked out from
+    /// event times; the least delayed event is the best guess. Differences under 2 s are just network delay.
+    /// </summary>
+    public DateTimeOffset ServerNow => time.GetUtcNow() + (relayOffset is { } o && o.Duration() >= TimeSpan.FromSeconds(2) ? o : TimeSpan.Zero);
+
+    /// <param name="live">False for the events in a welcome, which may be old: they only prove that the relay's clock is at least that far.</param>
+    private void LearnTime(DateTimeOffset eventUtc, bool live)
+    {
+        var offset = eventUtc - (time.GetUtcNow() - waited);
+        if (!live && offset <= TimeSpan.Zero) return;
+        if (relayOffset is null || offset > relayOffset) relayOffset = offset;
     }
 
     /// <summary>New, empty multiplayer session to join (or create) <paramref name="code"/>.</summary>
@@ -120,6 +305,8 @@ public sealed class SyncSession
         Status = SyncStatus.Joining;
         buffered.Clear();
         resyncRequestedAt = -1;
+        relayOffset = null;
+        caughtUp = false;
         Write(new JsonObject
         {
             ["v"] = ProtocolJson.Version,
@@ -155,8 +342,13 @@ public sealed class SyncSession
         Changed?.Invoke();
     }
 
-    public void OnMessage(string text)
+    /// <summary>How long the frame being handled had waited for the game.</summary>
+    private TimeSpan waited;
+
+    /// <param name="delay">Time since the frame arrived.</param>
+    public void OnMessage(string text, TimeSpan delay = default)
     {
+        waited = delay;
         if (text == "pong") return;
         JsonObject? o;
         try
@@ -206,12 +398,14 @@ public sealed class SyncSession
             ["op"] = op,
             ["args"] = args,
         });
-        var command = new PendingCommand(commandId, op, frame);
+        var command = new PendingCommand(commandId, op, frame, ServerNow);
         // The relay refuses everything else until the host's session has been shared.
         if (op == Ops.SessionImport) pending.Insert(0, command);
         else pending.Add(command);
         if (op == Ops.MemberLeave) leaving = true;
+        PendingChanged();
         Flush();
+        Changed?.Invoke();
         return OperationResult.Success(Status == SyncStatus.Online ? "" : "Offline: will be sent when reconnected");
     }
 
@@ -249,17 +443,17 @@ public sealed class SyncSession
             });
 
         var me = Data.Participants.FirstOrDefault(p => MemberId is not null && p.MemberId == MemberId)?.Key ?? $"{Name}@{World}";
-        if (!Data.Imported && importOnWelcome is { } start) Engine.Import(start, me);
+        if (!Data.Imported && Info.Import is { } start) Engine.Import(start, me);
         foreach (var c in pending.ToList())
         {
             if (c.Op == Ops.MemberLeave) continue;
-            var args = JsonNode.Parse(c.Frame)!["args"] as JsonObject ?? [];
-            var r = SessionOps.Apply(Engine, Clock, new ProtocolEvent(Info.LastSeq, c.CommandId, MemberId ?? me, c.Op, args, time.GetUtcNow()), MemberId);
+            var r = ApplyWaiting(Engine, Clock, c);
             if (!r.Ok) log.Add(DebugCategory.Sync, $"Waiting {c.Op} not applied: {r.Message}");
         }
         if (leaving && Data.Imported) Engine.End(me);
         pending.Clear();
-        importOnWelcome = null;
+        PendingChanged();
+        Info.Import = null;
         Status = SyncStatus.Closed;
         CloseReason = "Sharing turned off";
         log.Add(DebugCategory.Sync, "Sharing turned off; the session goes on on this PC");
@@ -319,14 +513,22 @@ public sealed class SyncSession
                 // This PC only, so the relay can't send it back: keep it.
                 PrivateLoot = Data.PrivateLoot,
                 PrivateExpenses = Data.PrivateExpenses,
+                UnrankedKeys = Data.UnrankedKeys,
             };
             info.LastSeq = 0;
+            Engine.Changed -= OnEngineChanged;
             Engine = new SessionEngine(fresh, "relay-client", Clock, log);
+            Engine.Changed += OnEngineChanged;
             log.Add(DebugCategory.Sync, "Relay sent a full reset; rebuilding the session");
         }
         ReadMembers(o["members"] as JsonArray);
         Status = SyncStatus.Online;
-        foreach (var e in (o["events"] as JsonArray ?? []).OfType<JsonObject>()) Accept(ProtocolEvent.Parse(e));
+        foreach (var e in (o["events"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            var parsed = ProtocolEvent.Parse(e);
+            LearnTime(parsed.Utc, live: false);
+            Accept(parsed);
+        }
         Drain();
         log.Add(DebugCategory.Sync, $"Welcome as {Info.MemberId}, at seq {Info.LastSeq}, host {Data.HostMemberId}");
 
@@ -336,11 +538,14 @@ public sealed class SyncSession
         holdUntil = DateTimeOffset.MinValue;
         if (!Data.Imported && IsHost && pending.All(p => p.Op != Ops.SessionImport))
         {
-            var snapshot = importOnWelcome ?? SessionSnapshot.From(new SessionData { SessionId = Data.SessionId, Name = Data.Name, StartedUtc = Data.StartedUtc, State = SessionState.Preparing });
+            var snapshot = Info.Import ?? SessionSnapshot.From(new SessionData { SessionId = Data.SessionId, Name = Data.Name, StartedUtc = Data.StartedUtc, State = SessionState.Preparing });
+            var all = snapshot.Queue.Count;
+            snapshot = snapshot.Fit(MaxImportBytes);
+            if (snapshot.Queue.Count < all) Notice?.Invoke($"The {all - snapshot.Queue.Count} oldest finished maps were too many to share; they are in this PC's history.");
             // Players with LootKitty join as members; only the host's hand-added players come from the snapshot.
             Send(Ops.SessionImport, new JsonObject { ["snapshot"] = ProtocolJson.ToNode(snapshot) });
         }
-        importOnWelcome = null;
+        Info.Import = null;
         Flush();
         Changed?.Invoke();
     }
@@ -348,6 +553,7 @@ public sealed class SyncSession
     private void OnEvent(ProtocolEvent e)
     {
         if (Status != SyncStatus.Online) return; // events before the welcome are covered by it
+        LearnTime(e.Utc, live: caughtUp && buffered.Count == 0 && e.Seq == Info.LastSeq + 1); // not for a resend either
         Accept(e);
         Drain();
         Changed?.Invoke();
@@ -395,12 +601,28 @@ public sealed class SyncSession
 
     private void Apply(ProtocolEvent e)
     {
-        var mine = e.CommandId is not null && pending.RemoveAll(p => p.CommandId == e.CommandId) > 0;
+        var mine = e.CommandId is not null && Answered(e.CommandId);
+        var id = e.Op is Ops.LootAdd or Ops.ExpenseAdd && Guid.TryParse(e.Args["id"]?.GetValue<string>(), out var g) ? g : Guid.Empty;
+        var (loot, cost) = (Data.PrivateLoot.FirstOrDefault(x => x.Id == id), Data.PrivateExpenses.FirstOrDefault(x => x.Id == id));
+        var open = !mine && pending.Count > 0 && e.Op is Ops.QueueAdvance or Ops.MapStatus ? Data.Queue.Where(q => !q.IsFinished).Select(q => q.Id).ToHashSet() : [];
         var r = SessionOps.Apply(Engine, Clock, e, Info.MemberId);
+        foreach (var done in Data.Queue.Where(q => q.IsFinished && open.Contains(q.Id))) DropStatusOf(done.Id);
         Info.LastSeq = e.Seq;
+        Info.LastEventUtc = e.Utc;
         log.Add(DebugCategory.Sync, $"#{e.Seq} {e.Op} by {SessionOps.ActorKey(Data, e.Actor)}{(r.Ok ? "" : " — not applied: " + r.Message)}");
         if (mine && !r.Ok) Notice?.Invoke(r.Message);
+        if (r.Ok) SendCorrection(loot, cost);
         if (e.Op == Ops.MemberLeave && e.Args["memberId"]?.GetValue<string>() == Info.MemberId) Close("You left the session");
+    }
+
+    /// <summary>
+    /// Somebody else finished this map while our "portal opened" or "inside the dungeon" was still waiting (we dropped out
+    /// of the session in there): sent now, it would put the map back in the queue.
+    /// </summary>
+    private void DropStatusOf(Guid map)
+    {
+        if (pending.RemoveAll(c => c.Op == Ops.MapStatus && IdOf(c) == map
+            && Args(c)["status"]?.GetValue<string>() is not (nameof(Queue.MapStatus.Completed) or nameof(Queue.MapStatus.Skipped))) > 0) PendingChanged();
     }
 
     private void OnStatus(JsonObject o)
@@ -415,6 +637,7 @@ public sealed class SyncSession
     private void OnPresence(JsonObject o)
     {
         ReadMembers(o["members"] as JsonArray);
+        if (Status == SyncStatus.Online) caughtUp = true;
         foreach (var gone in statuses.Keys.Where(k => members.All(m => m.MemberId != k)).ToList()) statuses.Remove(gone);
         Changed?.Invoke();
     }
@@ -447,9 +670,9 @@ public sealed class SyncSession
             }
             return;
         }
-        if (commandId is not null) pending.RemoveAll(p => p.CommandId == commandId);
+        if (commandId is not null) Answered(commandId);
 
-        if (Status == SyncStatus.Joining && code is "not_found" or "full" or "taken" or "invalid" or "quota")
+        if (Status == SyncStatus.Joining && commandId is null && code is "not_found" or "full" or "taken" or "invalid" or "quota")
         {
             Gone = code == "not_found";
             Close(code switch
@@ -462,7 +685,7 @@ public sealed class SyncSession
             });
             return;
         }
-        Notice?.Invoke(code == "rate_limited" ? "Slow down a little: too many changes at once." : message);
+        Notice?.Invoke(message);
     }
 
     private void Write(JsonObject frame) => Outgoing?.Invoke(ProtocolJson.Write(frame));

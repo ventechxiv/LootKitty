@@ -47,8 +47,10 @@ internal sealed class MainWindow : Window
     private readonly Action<bool> showOverlay;
     private Guid? recapShown;
     private string recapText = "";
+    private SessionData? recapData;
+    private DateTime recapBuilt;
     private string lostKittyMessage = "";
-    private int? dragIndex;
+    private Guid? dragged;
     private bool typeCoordinates;
     private float typedX = 20f;
     private float typedY = 20f;
@@ -65,6 +67,7 @@ internal sealed class MainWindow : Window
     private string manualName = "";
     private string manualWorld = "";
     private IReadOnlyList<SessionSummary>? history;
+    private int historyVersion = -1;
 
     public MainWindow(SessionController sessions, TreasureCatalog catalog, SessionRepository repository, LootKittySettings settings, Action saveSettings, IPartyList party, MapDetectionService detection, KittyExpressService expressService, PartySessionService partySessions, LostKittyService lostKitty, DungeonService dungeon, EconomyService economy, Action<bool> showOverlay)
         : base("LootKitty###LootKittyMain")
@@ -104,9 +107,11 @@ internal sealed class MainWindow : Window
         DrawHeader();
         if (sessions.LastMessage is { } msg)
         {
-            ImGui.TextColored(Theme.Pink, msg);
-            ImGui.SameLine();
             if (ImGui.SmallButton("OK##dismiss")) sessions.LastMessage = null;
+            ImGui.SameLine();
+            ImGui.PushStyleColor(ImGuiCol.Text, Theme.Pink);
+            ImGui.TextWrapped(msg);
+            ImGui.PopStyleColor();
         }
         ImGui.Separator();
 
@@ -180,7 +185,7 @@ internal sealed class MainWindow : Window
         }
 
         var d = engine.Data;
-        var now = DateTimeOffset.UtcNow;
+        var now = sessions.Now;
         Theme.Heading(d.Name);
         ImGui.SameLine();
         ImGui.TextColored(Theme.Dim, $"· {SessionStateRules.Label(d.State)}");
@@ -239,15 +244,19 @@ internal sealed class MainWindow : Window
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("The compact overlay: what matters right now, without this window.");
         ImGui.SameLine();
         var endLabel = sessions.Sync is { IsHost: false } ? "Leave session" : sessions.IsMultiplayer ? "End for everyone" : "End session";
-        if (ImGui.Button(endLabel)) ImGui.OpenPopup("##endsession");
+        var lastMap = sessions.Actions is { CanHost: true } ? QueueFollowUp.LastMap(sessions.Expected!.Data) : null;
+        if (ImGui.Button(endLabel))
+        {
+            lastMapDone = lastMap is not null && QueueFollowUp.LooksDone(sessions.Expected!.Data, lastMap, engine.AllLoot.Any(l => l.MapId == lastMap.Id && !l.Removed));
+            ImGui.OpenPopup("##endsession");
+        }
         if (ImGui.BeginPopup("##endsession"))
         {
             ImGui.TextUnformatted(sessions.Sync is { IsHost: false } ? "Leave this multiplayer session? It goes on without you." : sessions.IsMultiplayer ? "End the session for everyone and move it to history?" : "End this session and move it to history?");
+            if (lastMap is not null) ImGui.Checkbox($"{lastMap.Owner}'s {lastMap.MapType} is done: count it", ref lastMapDone);
             if (ImGui.Button(endLabel + "##confirm"))
             {
-                sessions.End();
-                history = null;
-                ranks.Invalidate();
+                sessions.End(lastMapDone);
                 ImGui.CloseCurrentPopup();
             }
             ImGui.SameLine();
@@ -287,7 +296,7 @@ internal sealed class MainWindow : Window
             if (!settings.MultiplayerConsent)
             {
                 Theme.Hint("Play together: everyone with LootKitty shares one queue, and each player's map is added by their own LootKitty.");
-                Theme.Hint("This sends your character name and world, and what you do in the session (maps, queue, state), to the LootKitty relay while you're in a session. Nothing else; nothing when you're not in one.");
+                Theme.Hint("This sends your character name and world, and what you do in the session (maps, queue, state), to the LootKitty relay while you're in a session; your zone and whether you're loading or busy too, unless you turn off \"Share my zone\" in Settings. In a party without a session it only asks, with hashed names, whether your party has one.");
                 if (ImGui.Button("Allow multiplayer sessions"))
                 {
                     settings.MultiplayerConsent = true;
@@ -460,7 +469,12 @@ internal sealed class MainWindow : Window
             var status = (int)e.Status;
             var names = Enum.GetNames<MapStatus>();
             if (ImGui.Combo($"##st{e.Id}", ref status, names, names.Length))
-                deferred = () => sessions.Show(sessions.Actions!.SetMapStatus(e.Id, (MapStatus)status));
+                deferred = () =>
+                {
+                    // Inside the dungeon means there was a portal: it counts as one.
+                    if ((MapStatus)status == MapStatus.InsideDungeon && e.Portal != PortalOutcome.PortalOpened) sessions.Actions!.SetMapStatus(e.Id, MapStatus.PortalOpened);
+                    sessions.Show(sessions.Actions!.SetMapStatus(e.Id, (MapStatus)status));
+                };
             ImGui.TableNextColumn();
             if (ImGui.SmallButton($"Up##{e.Id}") && index > 0) deferred = () => sessions.Show(sessions.Actions!.MoveMap(e.Id, index - 1));
             ImGui.SameLine();
@@ -503,7 +517,7 @@ internal sealed class MainWindow : Window
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(e.Id == engine.Data.CurrentEntryId ? "Current map" : e.Status == MapStatus.UpNext ? "Next pick" : "Drag to reorder");
         if (ImGui.BeginDragDropSource())
         {
-            dragIndex = index;
+            dragged = e.Id;
             ImGui.SetDragDropPayload(DragPayload, DragData);
             ImGui.TextUnformatted($"{e.Owner} · {e.MapType}");
             ImGui.EndDragDropSource();
@@ -511,12 +525,11 @@ internal sealed class MainWindow : Window
         if (ImGui.BeginDragDropTarget())
         {
             var payload = ImGui.AcceptDragDropPayload(DragPayload);
-            if (!payload.IsNull && payload.IsDelivery() && dragIndex is { } from)
+            if (!payload.IsNull && payload.IsDelivery() && dragged is { } id)
             {
                 var to = index;
-                var id = engine.Data.Queue[from].Id;
                 deferred = () => sessions.Show(sessions.Actions!.MoveMap(id, to));
-                dragIndex = null;
+                dragged = null;
             }
             ImGui.EndDragDropTarget();
         }
@@ -582,6 +595,7 @@ internal sealed class MainWindow : Window
             else Theme.Hint(typed.SpotIndex is null ? "No known spot nearby: the typed point will be used as is." : $"Matches a known spot at {typed.MapX:0.0}, {typed.MapY:0.0}.");
             if (typed is not null && ImGui.Button("Add to queue##typed"))
                 sessions.Show(sessions.Actions!.AddMap(Guid.NewGuid(), owners[ownerIndex], rank.RankId, rank.ShortName, typed));
+            if (typed is not null) DrawSetSpot(engine, owners[ownerIndex], rank, typed);
             return;
         }
         if (selectedTerritory != 0)
@@ -605,6 +619,19 @@ internal sealed class MainWindow : Window
             sessions.Show(sessions.Actions!.AddMap(Guid.NewGuid(), owners[ownerIndex], rank.RankId, rank.ShortName, location));
             selectedSpot = -1;
         }
+        if (spot is not null) DrawSetSpot(engine, owners[ownerIndex], rank, spot.ToLocation(LocationConfidence.Manual));
+    }
+
+    /// <summary>For a map already queued without its spot: fills it in instead of adding a second one.</summary>
+    private void DrawSetSpot(SessionEngine engine, string owner, TreasureRank rank, TreasureLocation location)
+    {
+        if (sessions.Actions is not { } actions || (!actions.CanHost && owner != sessions.LocalName)) return;
+        var waiting = engine.Data.Queue.Where(e => !e.IsFinished && e.Location is null && e.Owner == owner && e.RankId == rank.RankId)
+            .OrderByDescending(e => e.Id == engine.Data.CurrentEntryId).FirstOrDefault();
+        if (waiting is null) return;
+        ImGui.SameLine();
+        if (ImGui.Button("Set as the queued map's spot")) sessions.Show(actions.SetLocation(waiting.Id, location));
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip($"{owner}'s {rank.ShortName} is in the queue without a spot. This fills it in.");
     }
 
     // ---- Party ---------------------------------------------------------------------------------------------------
@@ -718,7 +745,8 @@ internal sealed class MainWindow : Window
         if (lostKittyMessage.Length > 0) ImGui.TextColored(Theme.Pink, lostKittyMessage);
         if (lostKitty.LastNudge.Length > 0) ImGui.TextColored(Theme.Gold, lostKitty.LastNudge);
 
-        var summary = LostKittyStats.Summarize(engine.Data.LostKittyIncidents);
+        var excluded = DoorDemocracyPanel.ExcludedKeys(sessions, settings);
+        var summary = LostKittyStats.Summarize(settings.TrackLostKittyStats ? engine.Data.LostKittyIncidents.Where(i => !excluded.Contains(i.Key)) : []);
         if (summary.LostKittyOfTheNight is { } top)
             ImGui.TextColored(Theme.Pink, settings.TeasingTitles ? KittyMessages.LostKittyOfTheNight(top.Name, top.WrongTurns) : $"Most wrong turns: {top.Name} ({top.WrongTurns})");
         Theme.Hint("Nobody counts as lost while loading, teleporting, fighting, in a cutscene or duty, or within 3 minutes of a new destination. " +
@@ -759,8 +787,17 @@ internal sealed class MainWindow : Window
 
     private void DrawHistory()
     {
-        history ??= repository.ListHistory(TimeProvider.System);
-        if (ImGui.SmallButton("Refresh")) history = repository.ListHistory(TimeProvider.System);
+        if (historyVersion != sessions.HistoryVersion)
+        {
+            historyVersion = sessions.HistoryVersion;
+            history = repository.ListHistory(Steady.Clock);
+            // The session whose recap is open may have been deleted, or have got a newer part.
+            recapData = history.FirstOrDefault(s => s.SessionId == recapShown) is { } shown ? repository.LoadHistory(shown.FilePath) : null;
+            if (recapData is null) recapShown = null;
+            recapText = "";
+        }
+        history ??= repository.ListHistory(Steady.Clock);
+        if (ImGui.SmallButton("Refresh")) history = repository.ListHistory(Steady.Clock);
         if (history.Count == 0)
         {
             Theme.Hint("No finished sessions yet.");
@@ -788,10 +825,18 @@ internal sealed class MainWindow : Window
             if (ImGui.SmallButton((recapShown == s.SessionId ? "Hide" : "Recap") + "##recap" + s.SessionId))
             {
                 recapShown = recapShown == s.SessionId ? null : s.SessionId;
-                recapText = recapShown is null || repository.LoadHistory(s.FilePath) is not { } data ? "" : RecapOf(data);
+                recapData = recapShown is null ? null : repository.LoadHistory(s.FilePath);
+                recapText = "";
             }
         }
         ImGui.EndTable();
+        if (recapData is { } open) economy.Want(Unsold(open));
+        if (recapData is { } data && (recapText.Length == 0 || Steady.Now - recapBuilt > TimeSpan.FromSeconds(1)))
+        {
+            // Kept up to date with prices that arrive and settings that change.
+            recapBuilt = Steady.Now;
+            recapText = RecapOf(data);
+        }
         if (recapShown is not null && recapText.Length > 0)
         {
             ImGui.Separator();
@@ -802,13 +847,14 @@ internal sealed class MainWindow : Window
         }
     }
 
+    private static IEnumerable<uint> Unsold(SessionData data) =>
+        data.Loot.Concat(data.PrivateLoot).Where(r => r.Trade == Core.Economy.ItemTrade.Marketable && r.SoldFor is null).Select(r => r.ItemId);
+
     private string RecapOf(SessionData data)
     {
-        var ids = data.Loot.Concat(data.PrivateLoot).Where(r => r.Trade == Core.Economy.ItemTrade.Marketable && r.SoldFor is null).Select(r => r.ItemId);
-        economy.Want(ids);
-        var report = Core.Economy.ProfitCalculator.Build(data, data.Loot.Concat(data.PrivateLoot), data.Expenses.Concat(data.PrivateExpenses), economy.Price, DateTimeOffset.UtcNow);
+        var report = Core.Economy.ProfitCalculator.Build(data, data.Loot.Concat(data.PrivateLoot), data.Expenses.Concat(data.PrivateExpenses), economy.Price, Steady.Clock.GetUtcNow());
         var excluded = data.UnrankedKeys.ToHashSet();
-        if (settings.ExcludeMeFromRankings) excluded.UnionWith(data.Participants.Where(p => p.IsLocalPlayer).Select(p => p.Key));
+        if (settings.ExcludeMeFromRankings) excluded.UnionWith(data.MyKeys().Append(sessions.LocalKey));
         return Core.Economy.Recap.Build(data, report, excluded,
             new Core.Economy.RecapOptions(settings.TeasingTitles, settings.RecapJokes && settings.PlayfulMessages, settings.LostKittyEnabled && settings.TrackLostKittyStats, economy.PriceNote),
             DateTimeOffset.Now);
@@ -817,7 +863,9 @@ internal sealed class MainWindow : Window
     // ---- Settings ------------------------------------------------------------------------------------------------
 
     private DateTime confirmDeleteUntil;
+    private bool lastMapDone;
     private string privacyMessage = "";
+    private bool stoppedSharing;
 
     /// <summary>What leaves this PC right now, in one place, with a one-click way to stop all of it.</summary>
     private void DrawPrivacySummary(ref bool changed)
@@ -831,39 +879,43 @@ internal sealed class MainWindow : Window
             if (settings.SharePosition) shared.Add("rough distance to the treasure");
             if (settings.ShareLoot) shared.Add("your loot and costs");
         }
-        if (settings.UseUniversalis) shared.Add("item ids and your market to Universalis (no character data)");
-        ImGui.TextColored(Theme.Dim, shared.Count == 0
-            ? "Shared now: nothing. Everything stays on this PC."
-            : $"Shared {(online ? "in this session" : "when you're in a session")}: {string.Join("; ", shared)}.");
-        if (shared.Count > 0 && ImGui.SmallButton("Stop sharing everything"))
+        if (shared.Count > 0) Theme.Hint($"Shared {(online ? "in this session" : "when you're in a session")}: {string.Join("; ", shared)}.");
+        if (settings.UseUniversalis) Theme.Hint("Sent to Universalis whenever prices are needed, also without a session: item ids and your world or data center (no character data).");
+        var sharing = shared.Count > 0 || settings.UseUniversalis;
+        if (!sharing) Theme.Hint("Shared now: nothing. Everything stays on this PC.");
+        if (sharing && ImGui.SmallButton("Stop sharing everything"))
         {
             settings.MultiplayerConsent = settings.ShareZone = settings.SharePosition = settings.ShareLoot = settings.UseUniversalis = false;
             sessions.OnConsentChanged();
             changed = true;
-            privacyMessage = "Sharing is off. Your session continues on this PC only.";
+            stoppedSharing = true;
+            privacyMessage = "";
         }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Turns off multiplayer, zone, distance and loot sharing, and Universalis prices. Nothing already sent can be called back, but nothing more is sent.");
         ImGui.SameLine();
-        var confirming = DateTime.UtcNow < confirmDeleteUntil;
+        var confirming = Steady.Now < confirmDeleteUntil;
         if (ImGui.SmallButton(confirming ? "Click again to delete all history" : "Delete session history"))
         {
-            if (!confirming) confirmDeleteUntil = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            if (!confirming) confirmDeleteUntil = Steady.Now + TimeSpan.FromSeconds(5);
             else
             {
                 confirmDeleteUntil = DateTime.MinValue;
                 try
                 {
-                    var n = repository.DeleteHistory();
-                    history = null;
+                    var n = repository.DeleteHistory(sessions.Engine?.Data.SessionId, sessions.Sync?.Info.Import?.SessionId);
                     privacyMessage = $"Deleted {n} finished session{(n == 1 ? "" : "s")} from this PC.";
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    privacyMessage = "Couldn't delete history: " + ex.Message;
+                    privacyMessage = "Couldn't delete all history: " + ex.Message;
                 }
+                sessions.HistoryChanged();
             }
         }
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Finished sessions saved on this PC (History tab). The running session is kept. This can't be undone.");
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Finished sessions saved on this PC (History tab). The running session is kept, with anything saved from earlier in it. This can't be undone.");
+        // Gone as soon as anything is shared again, wherever that was turned on.
+        if (settings.MultiplayerConsent || settings.ShareZone || settings.SharePosition || settings.ShareLoot || settings.UseUniversalis) stoppedSharing = false;
+        if (stoppedSharing) Theme.Hint(sessions.Engine is { IsActive: true } ? "Sharing is off. Your session continues on this PC only." : "Sharing is off.");
         if (privacyMessage.Length > 0) Theme.Hint(privacyMessage);
     }
 
@@ -871,7 +923,7 @@ internal sealed class MainWindow : Window
     {
         var changed = false;
         Theme.Heading("Privacy");
-        Theme.Hint("Nothing leaves this PC unless you allow multiplayer and join a session.");
+        Theme.Hint("Nothing about your sessions leaves this PC unless you allow multiplayer (market prices have their own setting). Then, in a party, LootKitty asks the relay (with hashed names) whether your party has a session; the rest is only sent while you're in one.");
         if (Check("Allow joining multiplayer sessions", () => settings.MultiplayerConsent, v => settings.MultiplayerConsent = v,
             "Sends your character name and world, and your session actions (maps, queue, state), to the session relay while you're in a session."))
         {
@@ -885,9 +937,9 @@ internal sealed class MainWindow : Window
             settings.RelayUrl = relay.Trim();
             changed = true;
         }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Leave empty to use the built-in relay. For self-hosting or testing (e.g. http://127.0.0.1:8787). Takes effect for the next session.");
         changed |= Check("Use multiplayer automatically in a party", () => settings.AutoPartySessions, v => settings.AutoPartySessions = v,
             "Starting a session in a party shares it with the party, and you join your party's session without a code.");
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Leave empty to use the built-in relay. For self-hosting or testing (e.g. http://127.0.0.1:8787). Takes effect for the next session.");
         changed |= Check("Share my zone with the session", () => settings.ShareZone, v => settings.ShareZone = v,
             "Zone, instance and what you're doing (loading, teleporting, in combat…) for party arrival and Lost Kitty. Off: you show as \"location unknown\" and are never counted as lost.");
         changed |= Check("Share my distance to the treasure", () => settings.SharePosition, v => settings.SharePosition = v,
@@ -925,7 +977,7 @@ internal sealed class MainWindow : Window
         ImGui.Separator();
         Theme.Heading("Maps");
         changed |= Check("Add my deciphered map to the queue automatically", () => settings.AutoAddMyMaps, v => settings.AutoAddMyMaps = v,
-            "Reads your Key Items and, when you open the map, the treasure map window. Nothing is clicked or sent.");
+            "Reads your Key Items and, when you open the map, the treasure map window. Nothing is clicked. In a multiplayer session the map and its spot are shared with the party.");
         changed |= Check("Place the treasure flag after a Kitty Express teleport", () => settings.AutoFlagAfterTeleport, v => settings.AutoFlagAfterTeleport = v,
             "Only once the destination zone has loaded, and only if the destination hasn't changed meanwhile.");
         changed |= Check("Announce the next destination", () => settings.KittyExpressNotices, v => settings.KittyExpressNotices = v,

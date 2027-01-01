@@ -1,6 +1,7 @@
 using LootKitty.Core.Diagnostics;
 using LootKitty.Core.Settings;
 using LootKitty.Core.Sync;
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
 
 namespace LootKitty.Plugin;
@@ -25,22 +26,26 @@ internal sealed class PartySessionService : IDisposable
     private readonly IPartyList party;
     private readonly IPlayerState playerState;
     private readonly IDataManager data;
+    private readonly ICondition condition;
     private readonly SessionController sessions;
     private readonly LootKittySettings settings;
     private readonly DebugLog log;
     private readonly HashSet<string> handledCodes = [];
+    /// <summary>Per character: an alt in the same party still joins by itself.</summary>
+    private string Handled(string code) => sessions.LocalKey + code;
     private DateTime nextTick;
     private string partySignature = "";
-    private DateTime partyChangedUtc = DateTime.UtcNow;
+    private DateTime partyChangedUtc = Steady.Now;
     private DateTime nextLookupUtc;
     private bool lookupInFlight;
     private readonly PartyRegistration registration = new();
     private string conflictToldFor = "";
     private bool registerInFlight;
 
-    public PartySessionService(IFramework framework, IPartyList party, IPlayerState playerState, IDataManager data, SessionController sessions, LootKittySettings settings, DebugLog log)
+    public PartySessionService(IFramework framework, IPartyList party, IPlayerState playerState, IDataManager data, ICondition condition, SessionController sessions, LootKittySettings settings, DebugLog log)
     {
         this.data = data;
+        this.condition = condition;
         this.framework = framework;
         this.party = party;
         this.playerState = playerState;
@@ -61,7 +66,21 @@ internal sealed class PartySessionService : IDisposable
     public Action? PendingIfDeclined { get; private set; }
     public string PendingText { get; private set; } = "";
 
-    public void Dispose() => framework.Update -= OnUpdate;
+    private volatile bool disposed;
+
+    public void Dispose()
+    {
+        disposed = true;
+        framework.Update -= OnUpdate;
+    }
+
+    /// <summary>Finishes a background request on the framework thread, unless the plugin was unloaded meanwhile.</summary>
+    private Task OnFramework(Action action) => disposed
+        ? Task.CompletedTask
+        : framework.RunOnFrameworkThread(() =>
+        {
+            if (!disposed) Guard.Run(log, "PartySessionService answer", action);
+        });
 
     // ---- Starting a session ------------------------------------------------------------------------------------------
 
@@ -104,19 +123,19 @@ internal sealed class PartySessionService : IDisposable
                     code = await RelayApi.LookupPartyAsync(Http, baseUri, p.Key, me, CancellationToken.None).ConfigureAwait(false);
                     answered = true;
                 }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+                catch (Exception ex) // anything: the answer below must always come
                 {
                     log.Add(DebugCategory.Sync, "Party lookup failed: " + ex.Message);
                 }
             }
-            await framework.RunOnFrameworkThread(() =>
+            await OnFramework(() =>
             {
                 lookupInFlight = false;
                 if (sessions.Engine is { IsActive: true } || sessions.IsMultiplayer) return;
                 // Start is a clear wish to be in the party's session, also after leaving or dropping out of it.
                 if (code is not null && !sessions.IsGone(code))
                 {
-                    handledCodes.Add(code);
+                    handledCodes.Add(Handled(code));
                     sessions.JoinMultiplayer(code);
                     return;
                 }
@@ -138,11 +157,12 @@ internal sealed class PartySessionService : IDisposable
 
     private void OnUpdateCore(IFramework _)
     {
-        var now = DateTime.UtcNow;
+        var now = Steady.Now;
         if (now < nextTick) return;
         nextTick = now + TimeSpan.FromSeconds(1);
 
-        Party = ReadParty();
+        // Duty Finder fills the party with strangers: in such a duty the party from before it still counts.
+        if (!InOtherDuty) Party = ReadParty();
         var signature = Party?.Signature ?? "";
         if (signature != partySignature)
         {
@@ -151,15 +171,27 @@ internal sealed class PartySessionService : IDisposable
             nextLookupUtc = now;
             if (Party is not null) log.Add(DebugCategory.PartyLocation, $"Party changed: {Party.Members.Count} members, leader {Party.LeaderName}");
         }
+        if (PendingAfterConsent is { } accept && settings.MultiplayerConsent)
+        {
+            // Allowed on the Dashboard or in Settings while the notice was open: the question is answered.
+            ClearConsent();
+            accept();
+        }
+        UpdateRegistration(now); // also when automatic sessions are off: then it takes the session out of the directory
         if (!settings.AutoPartySessions || !playerState.IsLoaded)
         {
             Status = settings.AutoPartySessions ? "Not logged in" : "Automatic party sessions are off";
             return;
         }
 
-        UpdateRegistration(now);
         LookForPartySession(now);
     }
+
+    /// <summary>Set once the dungeon list is known. A treasure dungeon is always entered with one's own party.</summary>
+    public Func<bool> InTreasureDungeon { get; set; } = () => false;
+
+    private bool InDuty => condition[ConditionFlag.BoundByDuty] || condition[ConditionFlag.BoundByDuty56] || condition[ConditionFlag.BoundByDuty95];
+    private bool InOtherDuty => condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51] || (InDuty && !InTreasureDungeon());
 
     private PartyInfo? ReadParty()
     {
@@ -219,17 +251,19 @@ internal sealed class PartySessionService : IDisposable
     {
         if (registerInFlight) return;
         var sync = sessions.Sync;
-        var hosting = sync is { IsHost: true, Status: SyncStatus.Online } && sync.Data.Imported && settings.MultiplayerConsent;
+        var hosting = sync is { IsHost: true, Status: SyncStatus.Online } && sync.Data.Imported && settings.MultiplayerConsent && settings.AutoPartySessions;
 
         // Stop advertising: session over, no longer host, left the party, or the leader changed (new key).
+        if (Party is null && offering) ClearConsent(); // nothing to look for any more
         if (registration.Active is { } old && (!hosting || Party is null || Party.Key != old.Key || sync!.Info.Code != old.Code))
         {
             registration.Clear();
-            if (TryBaseUri(out var b) && (sync?.Info.Token ?? lastToken) is { } t)
+            if (lastRelay is { } b && lastToken is { } t)
                 Fire(() => RelayApi.UnregisterPartyAsync(Http, b, old.Key, old.Code, t, CancellationToken.None), "unregister");
         }
-        if (!hosting || Party is not { IsParty: true } p || !TryBaseUri(out var baseUri)) return;
-        lastToken = sync!.Info.Token;
+        if (!hosting || Party is not { IsParty: true } p || RelayApi.BaseUri(sync!.Info.RelayUrl) is not { } baseUri) return;
+        lastRelay = baseUri; // the session's own relay; the address in Settings may have changed since
+        lastToken = sync.Info.Token;
         if (!registration.ShouldRegister(sync.Info.Code, p.Signature, now)) return;
 
         var code = sync.Info.Code;
@@ -243,20 +277,20 @@ internal sealed class PartySessionService : IDisposable
             {
                 answer = await RelayApi.RegisterPartyStatusAsync(Http, baseUri, p.Key, code, token, p.Roster, CancellationToken.None).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            catch (Exception ex) // anything: the answer below must always come
             {
                 log.Add(DebugCategory.Sync, "Party registration failed: " + ex.Message);
             }
-            await framework.RunOnFrameworkThread(() =>
+            await OnFramework(() =>
             {
                 registerInFlight = false;
                 if (answer is { } a && (int)a is >= 200 and < 300)
                 {
-                    registration.Succeeded(p.Key, code, DateTime.UtcNow);
+                    registration.Succeeded(p.Key, code, Steady.Now);
                     Status = $"Session shared with the party ({p.Members.Count} members)";
                     return;
                 }
-                registration.Failed(DateTime.UtcNow);
+                registration.Failed(Steady.Now);
                 var conflict = answer == System.Net.HttpStatusCode.Conflict;
                 Status = conflict ? "Your party already has another LootKitty session" : "Couldn't share the session with the party; trying again in a minute";
                 if (!conflict || conflictToldFor == code) return;
@@ -266,7 +300,9 @@ internal sealed class PartySessionService : IDisposable
         });
     }
 
+    /// <summary>Of the session registered last, which may not be the current one any more.</summary>
     private string? lastToken;
+    private Uri? lastRelay;
 
     /// <summary>Party member without a session: look for the party's session and join it.</summary>
     private void LookForPartySession(DateTime now)
@@ -274,6 +310,18 @@ internal sealed class PartySessionService : IDisposable
         if (lookupInFlight || PendingAfterConsent is not null || now < nextLookupUtc) return;
         if (Party is not { IsParty: true } p || sessions.IsMultiplayer || sessions.Busy || sessions.Engine is { IsActive: true }) return;
         if (!TryBaseUri(out var baseUri) || MyHash(p) is not { } me) return;
+        if (!settings.MultiplayerConsent)
+        {
+            // Nothing is sent before the player agrees, not even this question. Asked once, and not in the middle of a duty.
+            if (settings.PartyOfferDeclined) Status = "In a party; multiplayer isn't allowed yet (Settings)";
+            else if (!InDuty)
+            {
+                AskConsent("You're in a party. LootKitty can look for your party's treasure map session and join it by itself.",
+                    () => nextLookupUtc = Steady.Now, () => settings.PartyOfferDeclined = true);
+                offering = true;
+            }
+            return;
+        }
         nextLookupUtc = now + PartyDiscovery.LookupDelay(now - partyChangedUtc);
         lookupInFlight = true;
         Task.Run(async () =>
@@ -283,25 +331,18 @@ internal sealed class PartySessionService : IDisposable
             {
                 code = await RelayApi.LookupPartyAsync(Http, baseUri, p.Key, me, CancellationToken.None).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+            catch (Exception ex) // anything: the answer below must always come
             {
                 log.Add(DebugCategory.Sync, "Party lookup failed: " + ex.Message);
             }
-            await framework.RunOnFrameworkThread(() =>
+            await OnFramework(() =>
             {
                 lookupInFlight = false;
                 Status = code is null ? "In a party; no party session yet" : $"Party session found ({SessionController.FormatCode(code)})";
-                if (code is null || handledCodes.Contains(code)) return;
-                if (sessions.IsMultiplayer || sessions.Engine is { IsActive: true }) return;
-                if (settings.MultiplayerConsent)
-                {
-                    handledCodes.Add(code);
-                    sessions.JoinMultiplayer(code);
-                    return;
-                }
-                AskConsent($"{p.LeaderName}'s party is running a LootKitty session. Join it?",
-                    () => { handledCodes.Add(code); sessions.JoinMultiplayer(code); },
-                    () => handledCodes.Add(code));
+                if (code is null || handledCodes.Contains(Handled(code)) || sessions.HasLeft(code)) return;
+                if (sessions.IsMultiplayer || sessions.Busy || sessions.Engine is { IsActive: true } || !settings.MultiplayerConsent) return;
+                handledCodes.Add(Handled(code));
+                sessions.JoinMultiplayer(code);
             }).ConfigureAwait(false);
         });
     }
@@ -313,6 +354,17 @@ internal sealed class PartySessionService : IDisposable
         PendingText = text;
         PendingAfterConsent = accept;
         PendingIfDeclined = decline;
+        offering = false;
+    }
+
+    /// <summary>The open question is only the offer to look for a session (not the answer to a Start press).</summary>
+    private bool offering;
+
+    private void ClearConsent()
+    {
+        PendingAfterConsent = null;
+        PendingIfDeclined = null;
+        offering = false;
     }
 
     /// <summary>Called by the notice window.</summary>
@@ -320,8 +372,7 @@ internal sealed class PartySessionService : IDisposable
     {
         var accept = PendingAfterConsent;
         var decline = PendingIfDeclined;
-        PendingAfterConsent = null;
-        PendingIfDeclined = null;
+        ClearConsent();
         if (accepted)
         {
             settings.MultiplayerConsent = true;
@@ -332,6 +383,7 @@ internal sealed class PartySessionService : IDisposable
         else
         {
             decline?.Invoke();
+            saveSettings();
         }
     }
 
@@ -341,7 +393,7 @@ internal sealed class PartySessionService : IDisposable
         {
             await call().ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        catch (Exception ex)
         {
             log.Add(DebugCategory.Sync, $"Party {what} failed: " + ex.Message);
         }

@@ -15,6 +15,15 @@ export interface Env {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
+/** A malformed % sequence is just not a session code. */
+const decoded = (s: string): string => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return "";
+  }
+};
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -45,7 +54,7 @@ export default {
     const ws = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/ws$/);
     if (ws) {
       if (request.headers.get("Upgrade") !== "websocket") return json({ error: "WebSocket upgrade required" }, 426);
-      const code = normalizeCode(decodeURIComponent(ws[1]));
+      const code = normalizeCode(decoded(ws[1]));
       if (!code) return json({ error: "Not a session code" }, 404);
       return env.ROOMS.get(env.ROOMS.idFromName(code)).fetch(request);
     }
@@ -87,9 +96,9 @@ export class SessionRoom extends DurableObject<Env> {
     return this.room.isHost(token);
   }
 
-  /** RPC: the host may remove the party entry; after the session ended anyone holding a token may. */
+  /** RPC: the token may remove the party entry. */
   async canUnregister(token: string): Promise<boolean> {
-    return this.room.ended || (await this.room.isHost(token));
+    return this.room.canUnregister(token);
   }
 
   /** RPC from the Worker: creates the room. False if the code is already in use. */

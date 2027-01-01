@@ -37,7 +37,7 @@ internal sealed class KittyExpressService : IDisposable
 
     private Dictionary<uint, UnlockedAetheryte> unlocked = [];
     private DateTime nextRefresh;
-    private (int Revision, uint Territory)? pendingTeleport;
+    private (int Revision, uint Territory, DateTime Until)? pendingTeleport;
     private int notifiedRevision = -1;
     private Guid notifiedSession;
 
@@ -144,7 +144,8 @@ internal sealed class KittyExpressService : IDisposable
         if (!advice.CanTeleport) return advice.TeleportBlockedReason;
 
         if (!GameActions.Teleport(target.AetheryteId)) return "The game didn't accept the teleport.";
-        pendingTeleport = (drawnForRevision, loc.TerritoryId);
+        // Long enough for the cast and the loading screen; after a cancelled cast it must not flag some later arrival.
+        pendingTeleport = (drawnForRevision, loc.TerritoryId, Steady.Now + TimeSpan.FromMinutes(1));
         TeleportStarted?.Invoke(unlocked.TryGetValue(target.AetheryteId, out var fee) ? fee.ListedGilCost : 0, Destination?.Id);
         log.Add(DebugCategory.Destination, $"Teleport requested to {target.Name} for revision {drawnForRevision}");
         return "";
@@ -165,6 +166,7 @@ internal sealed class KittyExpressService : IDisposable
     {
         if (pendingTeleport is not { } p) return;
         pendingTeleport = null;
+        if (Steady.Now > p.Until) return;
         var engine = sessions.Engine;
         // Only flag after the destination territory is confirmed, and only if it is still the same destination.
         if (territory != p.Territory || engine is null || !engine.IsDestinationCurrent(p.Revision))
@@ -185,7 +187,7 @@ internal sealed class KittyExpressService : IDisposable
 
     private void OnUpdateCore(IFramework _)
     {
-        var now = DateTime.UtcNow;
+        var now = Steady.Now;
         if (now >= nextRefresh)
         {
             nextRefresh = now + TimeSpan.FromSeconds(3);
@@ -203,7 +205,20 @@ internal sealed class KittyExpressService : IDisposable
             }
         }
 
+        FollowUp(now);
         AnnounceDestination(player);
+    }
+
+    private (Guid Map, DateTime Until)? followedUp;
+
+    /// <summary>Host: a current map whose spot was unknown got one, so the party is on its way (see <see cref="QueueFollowUp"/>).</summary>
+    private void FollowUp(DateTime now)
+    {
+        // With the changes still on their way: they may be about this very map.
+        if (sessions.Expected is not { IsActive: true } engine || sessions.Actions is not { } actions) return;
+        // Over the relay the change takes a moment to come back: don't send it again every frame.
+        if (followedUp is { } f && f.Map == engine.Data.CurrentEntryId && now < f.Until) return;
+        if (QueueFollowUp.StartTravel(engine.Data, actions) is { } map) followedUp = (map, now + TimeSpan.FromSeconds(15));
     }
 
     private void AnnounceDestination(PlayerTravelState player)

@@ -47,8 +47,11 @@ internal sealed class DungeonService : IDisposable
     private (int Index, DateTime Utc)? lastGlow;
     private Guid announcedOpen;
     private Guid announcedResult;
+    private SessionEngine? noticesFor;
     private DateTime nextTick;
     private uint lastTerritory;
+    private bool checkAfterLogin = true;
+    private DateTime checkAt = DateTime.MaxValue;
 
     public DungeonService(SessionController sessions, LootKittySettings settings, IFramework framework, IClientState clientState, IChatGui chat, Notifier notices, IDataManager data, DebugLog log)
     {
@@ -77,7 +80,7 @@ internal sealed class DungeonService : IDisposable
     public int DungeonCount => dungeonTerritories.Count;
 
     /// <summary>Who touched the gate last (for the outcome form's default), if recent.</summary>
-    public string? RecentSelector => lastSelector is { } s && DateTime.UtcNow - s.Utc < TimeSpan.FromMinutes(2) ? s.Key : null;
+    public string? RecentSelector => lastSelector is { } s && Steady.Now - s.Utc < TimeSpan.FromMinutes(2) ? s.Key : null;
 
     private void LoadTerritories(IDataManager data)
     {
@@ -95,7 +98,7 @@ internal sealed class DungeonService : IDisposable
         log.Add(DebugCategory.Capability, $"Treasure dungeons: {dungeonTerritories.Count} ({string.Join(", ", dungeonTerritories.Order())})");
     }
 
-    private bool CanRecord => settings.AutoDetectDungeon && sessions.Actions is { CanHost: true } && sessions.Engine is { IsActive: true };
+    private bool CanRecord => settings.AutoDetectDungeon && sessions.IsMine && sessions.Actions is { CanHost: true } && sessions.Expected is { IsActive: true };
 
     // ---- Game messages ---------------------------------------------------------------------------------------------
 
@@ -105,7 +108,7 @@ internal sealed class DungeonService : IDisposable
     {
         var id = message.LogMessageId;
         if (id is not (PortalAppeared or HandOnGate or GateWontOpen or GateGlows or TwoGateGlows or ChamberOpens) && !InTreasureDungeon) return;
-        if (sessions.Engine is not { IsActive: true } engine) return;
+        if (sessions.Expected is not { IsActive: true } engine) return;
         try
         {
             log.Add(DebugCategory.Dungeon, $"LogMessage {id}: {message.FormatLogMessageForDebugging()}");
@@ -118,18 +121,18 @@ internal sealed class DungeonService : IDisposable
                     if (message.SourceEntity is { IsPlayer: true } who)
                     {
                         var key = $"{who.Name.ExtractText()}@{who.HomeWorld.ValueNullable?.Name.ExtractText() ?? ""}";
-                        lastSelector = (MatchParticipant(engine.Data, key) ?? key, DateTime.UtcNow);
+                        lastSelector = (MatchParticipant(engine.Data, key) ?? key, Steady.Now);
                     }
                     break;
                 case GateGlows or TwoGateGlows:
-                    if (message.TryGetIntParameter(0, out var glow)) lastGlow = (glow, DateTime.UtcNow);
+                    if (message.TryGetIntParameter(0, out var glow)) lastGlow = (glow, Steady.Now);
                     break;
                 case GateWontOpen:
                     OnDoor(engine, success: false, message.TryGetIntParameter(0, out var gate) ? gate : null, finalChamber: false);
                     break;
                 case ChamberOpens:
                     var final = message.TryGetIntParameter(0, out var chamber) && chamber == 5;
-                    OnDoor(engine, success: true, lastGlow is { } g && DateTime.UtcNow - g.Utc < TimeSpan.FromSeconds(30) ? g.Index : null, final);
+                    OnDoor(engine, success: true, lastGlow is { } g && Steady.Now - g.Utc < TimeSpan.FromSeconds(30) ? g.Index : null, final);
                     break;
             }
         }
@@ -164,7 +167,7 @@ internal sealed class DungeonService : IDisposable
         var left = dungeonTerritories.Contains(lastTerritory) && !dungeonTerritories.Contains(territory);
         lastTerritory = territory;
         if (!CanRecord) return;
-        var engine = sessions.Engine!;
+        var engine = sessions.Expected!;
         if (left && engine.State is SessionState.InsideTreasureDungeon or SessionState.DungeonDecision)
         {
             // Without this the next map would be refused ("the party is still in the current map").
@@ -172,14 +175,63 @@ internal sealed class DungeonService : IDisposable
             log.Add(DebugCategory.Dungeon, "Left the treasure dungeon");
             return;
         }
-        if (!dungeonTerritories.Contains(territory)) return;
+        if (dungeonTerritories.Contains(territory)) RecordEntry(engine, territory);
+    }
+
+    private void RecordEntry(SessionEngine engine, uint territory)
+    {
         if (engine.CurrentEntry is not { IsFinished: false } current) return;
+        // A vote left open on an earlier map would take this dungeon's first door.
+        if (engine.ActiveDecision is { } stale && stale.MapId != current.Id) sessions.Actions!.CancelDecision(stale.Id);
         if (!SessionStateRules.DungeonEntryApplies(engine.State)) return;
         var actions = sessions.Actions!;
         actions.SetState(SessionState.InsideTreasureDungeon, force: engine.State != SessionState.PortalDecision, "Entered the treasure dungeon");
+        if (current.Portal != PortalOutcome.PortalOpened) actions.SetMapStatus(current.Id, MapStatus.PortalOpened); // its message was missed; there was one
         actions.SetMapStatus(current.Id, MapStatus.InsideDungeon);
         log.Add(DebugCategory.Dungeon, $"Entered treasure dungeon {territory}");
     }
+
+    /// <summary>
+    /// Leaving the dungeon is normally seen as it happens. After a crash or a restart inside it nobody saw it, and the
+    /// session would stay "inside" for good: looked at once after logging in or becoming the host, when nobody in the session is still inside.
+    /// </summary>
+    private void CheckAfterLogin(SessionEngine engine, DateTime now)
+    {
+        if (!sessions.Settled)
+        {
+            (checkAfterLogin, checkAt) = (true, DateTime.MaxValue);
+            return;
+        }
+        if (!CanRecord)
+        {
+            (checkAfterLogin, checkAt) = (true, DateTime.MaxValue); // also looked at on becoming the host: the old one may have crashed in there
+            return;
+        }
+        if (!checkAfterLogin) return;
+        if (sessions.Sync is { } sync && (sync.Status != Core.Sync.SyncStatus.Online || !sync.Data.Imported)) return; // the party may have moved on
+        if (checkAt == DateTime.MaxValue) checkAt = now + TimeSpan.FromSeconds(10); // everyone's zone arrives after connecting
+        if (now < checkAt) return;
+        if (InTreasureDungeon)
+        {
+            checkAfterLogin = false;
+            // The host was lost before the party went in, so nobody recorded it. Somebody outside: maybe the next map already.
+            if (!MemberZones().Any(z => !dungeonTerritories.Contains(z))) RecordEntry(engine, clientState.TerritoryType);
+            return;
+        }
+        if (dungeonTerritories.Count == 0 || engine.State is not (SessionState.InsideTreasureDungeon or SessionState.DungeonDecision))
+        {
+            checkAfterLogin = false;
+            return;
+        }
+        if (MemberZones().Any(dungeonTerritories.Contains)) return;
+        checkAfterLogin = false;
+        sessions.Actions!.SetState(SessionState.RecordingRewards, false, "No longer in the treasure dungeon");
+        log.Add(DebugCategory.Dungeon, "Back after leaving the treasure dungeon unseen");
+    }
+
+    /// <summary>Where the connected members who share it are (empty in a local session).</summary>
+    private IEnumerable<uint> MemberZones() => sessions.Sync is not { } s ? [] : s.Members.Where(m => m.Connected)
+        .Select(m => s.Statuses.TryGetValue(m.MemberId, out var st) ? st.Report.Territory : null).OfType<uint>();
 
     /// <summary>Records the door on the open vote, or on a vote-less decision created for it.</summary>
     private void OnDoor(SessionEngine engine, bool success, int? gate, bool finalChamber)
@@ -187,6 +239,11 @@ internal sealed class DungeonService : IDisposable
         if (!CanRecord) return;
         var actions = sessions.Actions!;
         var decision = engine.ActiveDecision;
+        if (decision is not null && decision.MapId != engine.Data.CurrentEntryId)
+        {
+            actions.CancelDecision(decision.Id);
+            decision = null;
+        }
         Guid id;
         if (decision is null)
         {
@@ -223,13 +280,21 @@ internal sealed class DungeonService : IDisposable
 
     private void OnUpdateCore(IFramework _)
     {
-        var now = DateTime.UtcNow;
+        var now = Steady.Now;
         if (now < nextTick) return;
         nextTick = now + TimeSpan.FromSeconds(1);
-        if (sessions.Engine is not { IsActive: true } engine || !settings.VoteNotices || !settings.ChatNotifications) return;
+        if (sessions.Engine is not { IsActive: true } engine) return;
+        CheckAfterLogin(sessions.Expected!, now);
+        if (!settings.VoteNotices || !settings.ChatNotifications) return;
         var latest = engine.Data.Decisions.LastOrDefault(d => !d.Cancelled);
+        var utc = sessions.Now;
+        if (!ReferenceEquals(engine, noticesFor))
+        {
+            // After a reload or a late join: a vote that was over by then is old news.
+            noticesFor = engine;
+            if (latest?.IsClosed(utc) == true) announcedOpen = announcedResult = latest.Id;
+        }
         if (latest is null) return;
-        var utc = DateTimeOffset.UtcNow;
         if (latest.Id != announcedOpen && !latest.IsClosed(utc))
         {
             announcedOpen = latest.Id;

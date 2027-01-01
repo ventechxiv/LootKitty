@@ -19,7 +19,8 @@ public static class SessionOps
         {
             return ApplyCore(engine, e, ActorKey(engine.Data, e.Actor));
         }
-        catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException or NullReferenceException or ArgumentException)
+        // Anything: an event that can't be applied must still count as seen, or it would come back forever.
+        catch (Exception ex)
         {
             return OperationResult.Fail($"Malformed {e.Op}: {ex.Message}");
         }
@@ -103,24 +104,12 @@ public static class SessionOps
                 return engine.RecordOutcome(Id(a, "id"), a["actualChoice"]?.GetValue<int>(), Enum<Dungeon.DecisionResult>(a, "result"),
                     a["selector"]?.GetValue<string>(), a["finalChamber"]?.GetValue<bool>() ?? false, actor);
             case Ops.LootAdd:
-                return engine.AddLoot(new Economy.LootRecord
-                {
-                    Id = Id(a, "id"), PlayerKey = Str(a, "player"), MapId = OptId(a, "mapId"), ItemId = a["itemId"]!.GetValue<uint>(),
-                    ItemName = Str(a, "name"), Quantity = a["quantity"]!.GetValue<long>(), Hq = a["hq"]?.GetValue<bool>() ?? false,
-                    Trade = Enum<Economy.ItemTrade>(a, "trade"), InDungeon = a["inDungeon"]?.GetValue<bool>() ?? false,
-                    SoldFor = a["soldFor"]?.GetValue<long>(), Source = Enum<Economy.EconomySource>(a, "source"),
-                    Removed = a["removed"]?.GetValue<bool>() ?? false, Utc = OptUtc(a),
-                }, actor);
+                return engine.AddLoot(Loot(a), actor);
             case Ops.LootUpdate:
                 return engine.CorrectLoot(Id(a, "id"), a["quantity"]!.GetValue<long>(), a["soldFor"]?.GetValue<long>(),
                     a["removed"]?.GetValue<bool>() ?? false, OptId(a, "mapId"), actor);
             case Ops.ExpenseAdd:
-                return engine.AddExpense(new Economy.ExpenseRecord
-                {
-                    Id = Id(a, "id"), PlayerKey = Str(a, "player"), MapId = OptId(a, "mapId"), Kind = Enum<Economy.ExpenseKind>(a, "kind"),
-                    Amount = a["amount"]!.GetValue<long>(), Note = a["note"]?.GetValue<string>() ?? "",
-                    Source = Enum<Economy.EconomySource>(a, "source"), Removed = a["removed"]?.GetValue<bool>() ?? false, Utc = OptUtc(a),
-                }, actor);
+                return engine.AddExpense(Expense(a), actor);
             case Ops.ExpenseUpdate:
                 return engine.CorrectExpense(Id(a, "id"), a["amount"]!.GetValue<long>(), a["note"]?.GetValue<string>() ?? "",
                     a["removed"]?.GetValue<bool>() ?? false, actor);
@@ -129,6 +118,22 @@ public static class SessionOps
                 return OperationResult.Fail($"Unknown operation {e.Op}");
         }
     }
+
+    internal static Economy.LootRecord Loot(JsonObject a) => new()
+    {
+        Id = Id(a, "id"), PlayerKey = Str(a, "player"), MapId = OptId(a, "mapId"), ItemId = a["itemId"]!.GetValue<uint>(),
+        ItemName = Str(a, "name"), Quantity = a["quantity"]!.GetValue<long>(), Hq = a["hq"]?.GetValue<bool>() ?? false,
+        Trade = Enum<Economy.ItemTrade>(a, "trade"), InDungeon = a["inDungeon"]?.GetValue<bool>() ?? false,
+        SoldFor = a["soldFor"]?.GetValue<long>(), Source = Enum<Economy.EconomySource>(a, "source"),
+        Removed = a["removed"]?.GetValue<bool>() ?? false, Utc = OptUtc(a),
+    };
+
+    internal static Economy.ExpenseRecord Expense(JsonObject a) => new()
+    {
+        Id = Id(a, "id"), PlayerKey = Str(a, "player"), MapId = OptId(a, "mapId"), Kind = Enum<Economy.ExpenseKind>(a, "kind"),
+        Amount = a["amount"]!.GetValue<long>(), Note = a["note"]?.GetValue<string>() ?? "",
+        Source = Enum<Economy.EconomySource>(a, "source"), Removed = a["removed"]?.GetValue<bool>() ?? false, Utc = OptUtc(a),
+    };
 
     private static string Str(JsonObject a, string name) =>
         a[name]?.GetValue<string>() ?? throw new FormatException($"{name} missing");

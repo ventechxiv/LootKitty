@@ -67,7 +67,8 @@ public static class QueuePicker
     private static QueueEntry Random(SessionData data, List<QueueEntry> eligible)
     {
         // Seed from things every client shares; Guid hashing is stable across processes.
-        var finished = data.Queue.Count(e => e.IsFinished);
+        // The current map counts as finished: it will be when this pick is made, and the map announced before must be the same.
+        var finished = data.Queue.Count(e => e.IsFinished || e.Id == data.CurrentEntryId);
         // Not HashCode.Combine: that is randomised per process, and every client must make the same pick.
         var seed = unchecked((data.SessionId.GetHashCode() * 31 + finished) * 31 + (data.CurrentEntryId?.GetHashCode() ?? 0));
         var ordered = eligible.OrderBy(e => e.Id).ToList(); // independent of list order

@@ -2,7 +2,7 @@
 
 *Find treasure. Make gil. Blame the kitty.*
 
-A Dalamud plugin for treasure map nights with your party. **Testing build (0.5.2.0)**: expect rough edges, and please
+A Dalamud plugin for treasure map nights with your party. **Testing build (0.5.3.0)**: expect rough edges, and please
 report what you find.
 
 ## Install (testers)
@@ -52,11 +52,12 @@ LootKitty never moves, fights, digs, opens doors or rolls loot for you.
 
 ## What gets sent (multiplayer)
 
-Nothing until you accept the one-time notice (Settings can turn it off again). Then, while you're in a session:
-your character name and world, what you do in the session (maps, queue, state), hashed names of your party so only
+Nothing until you accept the one-time notice (Settings can turn it off again). Then, in a party without a session, only
+hashed names, to ask whether your party has one. While you're in a session:
+your character name and world, what you do in the session (maps, queue, state, votes), the name and world of players you add by hand as host, hashed names of your party so only
 they can find the session, and for Lost Kitty your zone, instance and whether you're loading/teleporting/busy (can be
 turned off) plus, only if you turn it on, a rough distance to the treasure (at it, near, far). Never chat, account data,
-other characters, your position or where you walk. Your loot, gil and costs are sent only if you turn on "Share my
+your other characters, your position or where you walk. Your loot, gil and costs are sent only if you turn on "Share my
 loot with the party". Market prices: only with "Get market prices from Universalis" on, item ids and your world or data
 center name go to universalis.app (no character name). The relay is a small
 Cloudflare Worker (`relay/`); the protocol is in `docs/protocol.md`.

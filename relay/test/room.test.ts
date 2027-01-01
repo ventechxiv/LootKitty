@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { Conn, NAME_TAKEOVER_MS, HOST_GRACE_MS, IDLE_DELETE_MS, IDLE_RECHECK_MS, NUDGE_MIN_MS, Room, StatusRecord } from "../src/room";
+import { Conn, NAME_TAKEOVER_MS, HOST_GRACE_MS, IDLE_DELETE_MS, IDLE_RECHECK_MS, MAX_EVENTS, NUDGE_MIN_MS, Room, StatusRecord } from "../src/room";
 import { MemoryStore } from "../src/store";
 
 class FakeConn implements Conn {
@@ -54,6 +54,74 @@ describe("room", () => {
   beforeEach(() => {
     w = new World();
     w.room.init("5e551011-0000-4000-8000-000000000001", "Map night");
+  });
+
+  it("a member whose socket vanished without a close is seen as gone after a restart", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot([]) });
+    const zoey = await w.connect("Zoey");
+    host.open = false; // no onClose
+    w.reload();
+    expect(w.room.members.find((m) => m.memberId === "m1")!.disconnectedUtc).toBe(w.now);
+    expect(w.room.members.find((m) => m.memberId === "m2")!.disconnectedUtc).toBeNull();
+    w.now += HOST_GRACE_MS;
+    w.room.alarm();
+    expect(w.room.hostId).toBe("m2");
+    expect(zoey.open).toBe(true);
+  });
+
+  it("one socket can only become one member", async () => {
+    const host = await w.connect("Nyxxie");
+    host.take();
+    const hello = (name: string) => JSON.stringify({ v: 1, type: "hello", name, world: "Lamia", token: null, lastSeq: 0 });
+    await w.room.onMessage(host, hello("Ghost"));
+    expect(host.take("error")[0]).toMatchObject({ code: "invalid" });
+    const two = new FakeConn(w);
+    w.conns.push(two);
+    await Promise.all([w.room.onMessage(two, hello("Zoey")), w.room.onMessage(two, hello("Ghost"))]);
+    expect(w.room.members.map((m) => m.name)).toEqual(["Nyxxie", "Zoey"]);
+  });
+
+  it("an ended session only accepts leaving", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot() });
+    await w.command(host, "session.end", {});
+    host.take();
+    await w.command(host, "queue.mode", { mode: "RoundRobin" });
+    expect(host.take("error")[0]).toMatchObject({ code: "invalid" });
+    await w.command(host, "member.leave", { memberId: "m1" });
+    expect(host.open).toBe(false);
+  });
+
+  it("adding the same player twice doesn't use up places", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot([]) });
+    for (let i = 0; i < 9; i++) await w.command(host, "participant.add", { name: "Moogle", world: "Lamia" });
+    expect(w.room.manualPlayers).toEqual(["Moogle@Lamia"]);
+  });
+
+  it("a full log can still be left and ended", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot([]) });
+    const zoey = await w.connect("Zoey");
+    for (let seq = w.store.lastSeq() + 1; seq <= MAX_EVENTS; seq++) w.store.events.push({ seq, commandId: null, actor: "m1", op: "queue.mode", args: {}, utc: w.now });
+    host.take();
+    await w.command(host, "queue.mode", { mode: "RoundRobin" });
+    expect(host.take("error")[0]).toMatchObject({ code: "quota" });
+    await w.command(zoey, "member.leave", { memberId: "m2" });
+    expect(zoey.open).toBe(false);
+    await w.command(host, "session.end", {});
+    expect(w.room.ended).toBe(true);
+  });
+
+  it("steady use is saved, so a restart doesn't make the room look idle", async () => {
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot([]) });
+    for (let i = 0; i < 30; i++) { w.now += 30 * 60_000; await w.command(host, "queue.mode", { mode: "RoundRobin" }); }
+    host.open = false;
+    w.reload();
+    expect(w.room.alarm()).not.toBeNull();
+    expect(w.room.exists).toBe(true);
   });
 
   it("unknown room answers not_found", async () => {
@@ -321,6 +389,38 @@ describe("room: ended sessions and host check", () => {
     expect(await w.room.isHost(token)).toBe(false);
     const late = await w.connect("Lily");
     expect(late.take()[0]).toMatchObject({ type: "error", code: "not_found" });
+  });
+
+  it("a member who was offline when it ended gets what they missed", async () => {
+    const w = new World();
+    w.room.init("5e551011-0000-4000-8000-000000000001", "Map night");
+    const host = await w.connect("Nyxxie");
+    await w.command(host, "session.import", { snapshot: snapshot([]) });
+    const zoey = await w.connect("Zoey");
+    const { token } = zoey.take("welcome")[0];
+    const lastSeq = w.store.lastSeq();
+    zoey.close();
+    await w.command(host, "queue.mode", { mode: "RoundRobin" });
+    await w.command(host, "session.end", {});
+    const back = await w.connect("Zoey", { token, lastSeq });
+    expect(back.take("welcome")[0].events.map((e: any) => e.op)).toEqual(["queue.mode", "session.end"]);
+    w.now += NAME_TAKEOVER_MS * 2;
+    back.close();
+    expect((await w.connect("Zoey", { token: "wrong" })).take()[0]).toMatchObject({ type: "error", code: "not_found" });
+  });
+
+  it("lets the last player take the session out of the directory after leaving", async () => {
+    const w = new World();
+    w.room.init("5e551011-0000-4000-8000-000000000001", "Map night");
+    const host = await w.connect("Nyxxie");
+    const { token } = host.take("welcome")[0];
+    await w.command(host, "session.import", { snapshot: snapshot([]) });
+    const zoey = await w.connect("Zoey");
+    await w.command(host, "member.leave", { memberId: "m1" });
+    expect(await w.room.canUnregister(token)).toBe(false); // Zoey hosts it now
+    await w.command(zoey, "member.leave", { memberId: "m2" });
+    expect(await w.room.canUnregister(token)).toBe(true);
+    expect(await w.room.canUnregister("someone else")).toBe(false);
   });
 });
 

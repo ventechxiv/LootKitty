@@ -20,7 +20,7 @@ internal static class Guard
         }
         catch (Exception ex)
         {
-            var now = DateTime.UtcNow;
+            var now = Steady.Now;
             lock (Seen)
             {
                 if (Seen.TryGetValue(handler, out var s) && now - s.Last < Quiet)

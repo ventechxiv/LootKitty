@@ -18,12 +18,13 @@ internal sealed class LeaderboardsPanel(SessionController sessions, SessionRepos
     private int mapType;
     private int player;
     private List<SessionData>? history;
-
-    public void Invalidate() => history = null;
+    private int historyVersion = -1;
 
     public void Draw()
     {
-        history ??= repository.ListHistory(TimeProvider.System).Select(s => repository.LoadHistory(s.FilePath)).OfType<SessionData>().ToList();
+        if (historyVersion != sessions.HistoryVersion) history = null;
+        historyVersion = sessions.HistoryVersion;
+        history ??= repository.ListHistory(Steady.Clock).Select(s => repository.LoadHistory(s.FilePath)).OfType<SessionData>().ToList();
         var periods = Enum.GetValues<BoardPeriod>();
         var categories = Enum.GetValues<BoardCategory>()
             .Where(c => c != BoardCategory.LostKittyIncidents || (settings.LostKittyEnabled && settings.TrackLostKittyStats)).ToArray();
@@ -35,20 +36,21 @@ internal sealed class LeaderboardsPanel(SessionController sessions, SessionRepos
         ImGui.SetNextItemWidth(240);
         ImGui.Combo("##category", ref category, categories.Select(Leaderboards.Label).ToArray(), categories.Length);
         ImGui.SameLine();
-        if (ImGui.SmallButton("Refresh")) history = null;
+        if (ImGui.SmallButton("Refresh")) historyVersion = -1; // read again on the next frame; this one still uses it
 
         var now = DateTimeOffset.Now;
         var chosen = (BoardPeriod)period;
         var current = sessions.Engine?.Data;
         var pool = chosen == BoardPeriod.CurrentSession
             ? (current is null ? [] : [current])
-            : history!.Where(s => !s.IsSimulated && Leaderboards.InPeriod(s, chosen, now))
-                .Concat(current is { IsSimulated: false } c && Leaderboards.InPeriod(c, chosen, now) && history!.All(h => h.SessionId != c.SessionId) ? [c] : [])
+            // History can hold an earlier part of the running session: the running one counts.
+            : history!.Where(s => !s.IsSimulated && s.SessionId != current?.SessionId && Leaderboards.InPeriod(s, chosen, now))
+                .Concat(current is { IsSimulated: false } c && Leaderboards.InPeriod(c, chosen, now) ? [c] : [])
                 .ToList();
 
         var types = new[] { "All map types" }.Concat(pool.SelectMany(s => s.Queue.Select(e => e.MapType)).Where(t => t.Length > 0).Distinct().Order()).ToArray();
         mapType = Math.Clamp(mapType, 0, types.Length - 1);
-        var players = new[] { "Everyone" }.Concat(pool.SelectMany(s => s.Participants.Select(p => p.Key)).Distinct().Order()).ToArray();
+        var players = new[] { "Everyone" }.Concat(pool.SelectMany(s => s.Everyone().Select(p => p.Key)).Distinct().Order()).ToArray();
         player = Math.Clamp(player, 0, players.Length - 1);
         ImGui.SetNextItemWidth(200);
         ImGui.Combo("##maptype", ref mapType, types, types.Length);
@@ -65,9 +67,15 @@ internal sealed class LeaderboardsPanel(SessionController sessions, SessionRepos
         if (Leaderboards.UsesPrices(cat))
             economy.Want(pool.SelectMany(s => s.Loot.Concat(s.PrivateLoot)).Where(r => r.Trade == ItemTrade.Marketable && r.SoldFor is null).Select(r => r.ItemId));
 
-        var excluded = DoorDemocracyPanel.ExcludedKeys(sessions, settings).Concat(pool.SelectMany(s => s.UnrankedKeys)).ToHashSet();
+        // Others who left themselves out are noted per session (EconomyService), and left out of that session.
+        var excluded = new HashSet<string>();
+        if (settings.ExcludeMeFromRankings)
+        {
+            excluded.Add(sessions.LocalKey);
+            excluded.UnionWith(pool.SelectMany(s => s.MyKeys()));
+        }
         var filter = new BoardFilter(mapType == 0 ? null : types[mapType], player == 0 ? null : players[player]);
-        var rows = Leaderboards.Build(pool, cat, filter, economy.Price, excluded, DateTimeOffset.UtcNow);
+        var rows = Leaderboards.Build(pool, cat, filter, economy.Price, excluded, Steady.Clock.GetUtcNow());
 
         ImGui.Spacing();
         Theme.Heading($"{Leaderboards.Label(cat)} · {Leaderboards.Label(chosen)} ({pool.Count} session{(pool.Count == 1 ? "" : "s")})");

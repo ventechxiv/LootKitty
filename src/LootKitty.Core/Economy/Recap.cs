@@ -57,13 +57,13 @@ public static class Recap
         var duration = d.Duration(nowLocal.ToUniversalTime());
         sb.AppendLine("LOOTKITTY — MAP NIGHT RECAP");
         sb.AppendLine($"{d.Name} · {started:yyyy-MM-dd} · {(int)duration.TotalHours}h {duration.Minutes:00}m{(d.IsSimulated ? " · SIMULATED" : "")}");
-        sb.AppendLine($"Players: {string.Join(", ", d.Participants.Select(p => p.Name))}");
+        sb.AppendLine($"Players: {string.Join(", ", d.Everyone().Select(p => p.Name))}");
         sb.AppendLine();
 
         var completed = d.Queue.Count(e => e.Status == MapStatus.Completed);
         var portals = d.Queue.Count(e => e.Portal == PortalOutcome.PortalOpened);
         sb.AppendLine($"Maps completed: {completed}");
-        sb.AppendLine($"Portals opened: {portals}{(completed > 0 ? $" ({100.0 * portals / completed:0}% of maps)" : "")}");
+        sb.AppendLine($"Portals opened: {portals}{(completed > 0 ? $" ({100.0 * d.Queue.Count(e => e.Status == MapStatus.Completed && e.Portal == PortalOutcome.PortalOpened) / completed:0}% of completed maps)" : "")}");
         var doors = d.Decisions.Where(x => !x.Cancelled && x.Result != DecisionResult.Pending).ToList();
         if (doors.Count > 0)
             sb.AppendLine($"Doors: {doors.Count(x => x.Result == DecisionResult.Success)} opened, {doors.Count(x => x.Result == DecisionResult.Failure)} didn't");

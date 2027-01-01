@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.3.0 — testing build (2027-01-01)
+
+- **Your loot is safe:** leaving and rejoining a session, losing the connection or switching characters no longer loses loot
+  and costs recorded on your PC (A17).
+- **Logging in is not loot:** logging in during a session could record everything in your bags, and all your gil, as treasure
+  loot. That can't happen any more (A17).
+- **Only treasure counts as loot:** things from retainers, mail, crafting or trades no longer end up in a map's loot because
+  the party was still fighting, or because the game closed inside a dungeon (A17).
+- **Your next map shows up:** deciphering your next map before the host pressed Next map left it out of the queue (A17).
+- **The last map counts:** ending the session now asks whether the map you were on is done, so it shows up in the recap and
+  rankings without pressing Next map first (A17).
+- **Host logged out?** A host sitting at the title screen no longer blocks the party: someone else takes over after a minute (A17).
+- **Alts stay separate:** a session left open on your main no longer records what your alt does (A17).
+- **Fill in a missing spot:** on the Map Queue tab the host can set the spot of a map that is already queued (A17).
+- **Random order keeps its word:** Next map now goes to the map shown as up next (A17).
+- **Duty Finder stays private:** strangers in a duty are no longer treated as your treasure party (A18).
+- **You stay out when you leave:** LootKitty doesn't pull you back into a session you left. Pressing Start still does (A18).
+- **Asks first, once:** nothing is sent before you allow multiplayer, and "Not now" is remembered (A18).
+- **Maps:** a map you removed can be added again, and a portal marked by mistake can be taken back (A19).
+- **Door votes:** an old vote no longer swallows the next map's first door, results aren't announced again after a reload, and
+  the overlay doesn't go blank after a vote (A19).
+- **Playing on without the server:** maps, portals and doors recorded while it can't be reached are kept and counted, also if
+  you leave before it is back (A17).
+- **Vote timers** are right even if your PC's clock is off (A20).
+- **History and leaderboards:** players who left still count, "Leave me out of rankings" covers past sessions, prices load
+  without a running session, and the Refresh button works (A22).
+- **Teleport costs** are recorded even with loot recording off (A22).
+
 ## 0.5.2.0 — testing build (2026-12-31)
 
 - **Start always means your party's session:** if you left or dropped out, pressing Start takes you back into it instead of

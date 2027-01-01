@@ -24,7 +24,6 @@ namespace LootKitty.Plugin;
 internal sealed class LostKittyService : IDisposable
 {
     private readonly SessionController sessions;
-    private readonly KittyExpressService express;
     private readonly LootKittySettings settings;
     private readonly IFramework framework;
     private readonly IClientState clientState;
@@ -32,21 +31,21 @@ internal sealed class LostKittyService : IDisposable
     private readonly ICondition condition;
     private readonly IPartyList party;
     private readonly Notifier notices;
-    private readonly ArrivalNotices arrivals = new();
+    private ArrivalNotices arrivals = new();
+    private Guid arrivalsFor;
     private readonly DebugLog log;
-    private readonly LostKittyTracker tracker = new(TimeProvider.System);
-    private readonly StatusReporter reporter = new(TimeProvider.System);
+    private readonly LostKittyTracker tracker = new(Steady.Clock);
+    private readonly StatusReporter reporter = new(Steady.Clock);
     private readonly HashSet<uint> travelActions;
     private DateTime nextTick;
     private SyncSession? subscribed;
     private SyncStatus lastSyncStatus;
     private bool wasLost;
 
-    public LostKittyService(SessionController sessions, KittyExpressService express, LootKittySettings settings, IFramework framework,
+    public LostKittyService(SessionController sessions, LootKittySettings settings, IFramework framework,
         IClientState clientState, IObjectTable objects, ICondition condition, IPartyList party, Notifier notices, IDataManager data, DebugLog log)
     {
         this.sessions = sessions;
-        this.express = express;
         this.settings = settings;
         this.framework = framework;
         this.clientState = clientState;
@@ -71,7 +70,10 @@ internal sealed class LostKittyService : IDisposable
     /// <summary>The local player's own row, if in a session.</summary>
     public MemberTravel? Me { get; private set; }
 
-    public string LastNudge { get; private set; } = "";
+    /// <summary>The host's last reminder, as long as it is about the destination the party still has.</summary>
+    public string LastNudge => nudge is { } n && sessions.Engine is { IsActive: true } e && e.Data.SessionId == n.Session && e.Data.DestinationRevision == n.Revision
+        && Me?.Status != TravelStatus.AtTreasureLocation ? n.Text : "";
+    private (Guid Session, int Revision, string Text)? nudge;
 
     /// <summary>
     /// Teleport and Return, found by their English names in the Action sheet (row ids are not hard-coded; every row with the
@@ -101,19 +103,19 @@ internal sealed class LostKittyService : IDisposable
 
     private void OnUpdateCore(IFramework _)
     {
-        var now = DateTime.UtcNow;
+        var now = Steady.Now;
         if (now < nextTick) return;
         nextTick = now + TimeSpan.FromSeconds(1);
 
         Resubscribe();
-        var engine = sessions.Engine;
-        if (engine is not { IsActive: true } || !clientState.IsLoggedIn)
+        var engine = sessions.Expected; // Next map may have been pressed while the relay is out of reach: nobody is lost by following it
+        if (engine is not { IsActive: true } || !clientState.IsLoggedIn || !sessions.IsMine)
         {
             Clear();
             return;
         }
 
-        var destination = express.Destination?.Location;
+        var destination = Destination;
         var mine = ReadSelf(destination);
         // Sent even with Lost Kitty off (then without a zone), so "leave me out of rankings" reaches everyone.
         Report(mine);
@@ -123,7 +125,12 @@ internal sealed class LostKittyService : IDisposable
             return;
         }
 
-        var ctx = new TravelContext(engine.State, destination, engine.Data.DestinationRevision, HostKey(engine.Data));
+        var ctx = new TravelContext(engine.State, destination, engine.Data.DestinationRevision, HostKey(engine.Data), engine.Data.SessionId);
+        if (arrivalsFor != engine.Data.SessionId)
+        {
+            arrivalsFor = engine.Data.SessionId;
+            arrivals = new ArrivalNotices(); // destination numbers start over in every session
+        }
         var inputs = engine.Data.Participants.Select(p => Input(p, mine)).ToList();
         Board = tracker.Evaluate(ctx, inputs);
         Me = Board.Members.FirstOrDefault(m => engine.Data.Participants.FirstOrDefault(p => p.IsLocalPlayer)?.Key == m.Key);
@@ -132,8 +139,10 @@ internal sealed class LostKittyService : IDisposable
         NoticeIfLost(destination);
         if (settings.ArrivalNotices && LostKittyTracker.LostDetectionApplies(engine.State)
             && arrivals.Check(engine.Data.DestinationRevision, Me?.Status == TravelStatus.AtTreasureLocation, Board.AtTreasure, Board.Total, settings.PlayfulMessages) is { } arrival)
-            notices.Post("arrival:" + engine.Data.DestinationRevision + ":" + Board.AtTreasure, arrival);
+            notices.Post("arrival:" + engine.Data.SessionId + ":" + engine.Data.DestinationRevision + ":" + Board.AtTreasure, arrival);
     }
+
+    private Core.Queue.TreasureLocation? Destination => sessions.Expected?.CurrentEntry is { IsFinished: false } e ? e.Location : null;
 
     private void Clear()
     {
@@ -173,7 +182,7 @@ internal sealed class LostKittyService : IDisposable
 
         var bound = condition[ConditionFlag.BoundByDuty] || condition[ConditionFlag.BoundByDuty56] || condition[ConditionFlag.BoundByDuty95];
         // Inside a treasure dungeon the session itself says so; a duty while the party travels means a previous dungeon or other content.
-        if (bound) flags |= SessionStateRules.IsInsideTreasureContent(sessions.Engine?.State ?? SessionState.Idle) ? TravelFlags.None : TravelFlags.BoundByDuty;
+        if (bound) flags |= SessionStateRules.IsInsideTreasureContent(sessions.Expected?.State ?? SessionState.Idle) ? TravelFlags.None : TravelFlags.BoundByDuty;
 
         float? distance = null;
         if (objects.LocalPlayer is IBattleChara me)
@@ -188,7 +197,7 @@ internal sealed class LostKittyService : IDisposable
             }
         }
 
-        return new TravelObservation(ObservationSource.Self, DateTimeOffset.UtcNow, clientState.TerritoryType, (int)clientState.Instance,
+        return new TravelObservation(ObservationSource.Self, Steady.Clock.GetUtcNow(), clientState.TerritoryType, (int)clientState.Instance,
             DistanceBuckets.From(distance), flags);
     }
 
@@ -202,7 +211,7 @@ internal sealed class LostKittyService : IDisposable
             share ? mine.TerritoryId : null,
             share ? mine.Instance : null,
             share && settings.SharePosition ? mine.Distance : DistanceBucket.Unknown,
-            mine.Flags,
+            share ? mine.Flags : TravelFlags.None, // what the player is doing belongs to "Share my zone" too
             share,
             settings.TrackLostKittyStats,
             !settings.ExcludeMeFromRankings);
@@ -229,7 +238,7 @@ internal sealed class LostKittyService : IDisposable
             }
         }
         var fromParty = PartyListObservation(p, mine);
-        var best = TravelObservation.Best(report, fromParty, DateTimeOffset.UtcNow, tracker.Options.StaleAfter);
+        var best = TravelObservation.Best(report, fromParty, Steady.Clock.GetUtcNow(), tracker.Options.StaleAfter);
         // A player who stopped sharing isn't tracked from the party list either.
         return new MemberInput(p.Key, p.Name, p.MemberId is not null || p.HasPlugin, online, tracked, best);
     }
@@ -247,13 +256,13 @@ internal sealed class LostKittyService : IDisposable
             if (p.World.Length > 0 && world.Length > 0 && world != p.World) continue;
             var territory = m.Territory.RowId;
             float? distance = null;
-            if (express.Destination?.Location is { WorldX: { } x, WorldZ: { } z } dest && territory == dest.TerritoryId && territory == mine.TerritoryId)
+            if (Destination is { WorldX: { } x, WorldZ: { } z } dest && territory == dest.TerritoryId && territory == mine.TerritoryId)
             {
                 var dx = m.Position.X - x;
                 var dz = m.Position.Z - z;
                 distance = MathF.Sqrt(dx * dx + dz * dz);
             }
-            return new TravelObservation(ObservationSource.PartyList, DateTimeOffset.UtcNow, territory == 0 ? null : territory, null,
+            return new TravelObservation(ObservationSource.PartyList, Steady.Clock.GetUtcNow(), territory == 0 ? null : territory, null,
                 DistanceBuckets.From(distance), TravelFlags.None);
         }
         return null;
@@ -307,11 +316,12 @@ internal sealed class LostKittyService : IDisposable
     private void OnNudged(string fromMemberId)
     {
         var from = sessions.Sync?.Members.FirstOrDefault(m => m.MemberId == fromMemberId)?.Name ?? "The host";
-        var zone = express.Destination?.Location?.ZoneName ?? "the next treasure zone";
-        LastNudge = KittyMessages.Nudge(settings.PlayfulMessages, from, zone);
+        var zone = Destination?.ZoneName ?? "the next treasure zone";
+        var text = KittyMessages.Nudge(settings.PlayfulMessages, from, zone);
+        if (sessions.Engine is { } engine) nudge = (engine.Data.SessionId, engine.Data.DestinationRevision, text);
         log.Add(DebugCategory.LostKitty, "Reminder received from " + from);
         // A reminder was asked for by the host, so it shows even when other notices are off; it is never sent anywhere.
-        notices.Post("nudge", LastNudge + " (/lk express)", TimeSpan.FromSeconds(20), always: true);
+        notices.Post("nudge", text + " (/lk express)", TimeSpan.FromSeconds(20), always: true);
     }
 
     /// <summary>Host: reminds a member where the party is. Returns a message for the UI.</summary>

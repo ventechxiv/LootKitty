@@ -42,7 +42,7 @@ public sealed class Plugin : IDalamudPlugin
         this.chat = chat;
         this.clientState = clientState;
         var config = pi.ConfigDirectory.FullName;
-        var debugLog = new DebugLog(TimeProvider.System);
+        var debugLog = new DebugLog(Steady.Clock);
 
         settingsStore = new SettingsStore(Path.Combine(config, "settings.json"));
         var loaded = settingsStore.Load();
@@ -57,9 +57,9 @@ public sealed class Plugin : IDalamudPlugin
         debugLog.Add(DebugCategory.Capability, $"Treasure catalog: {catalog.RankCount} map types, {catalog.SpotCount} spots, {catalog.Problems.Count} problems");
 
         var repository = new SessionRepository(config);
-        var sessions = new SessionController(repository, playerState, framework, settings, log, debugLog);
+        var sessions = new SessionController(repository, playerState, framework, settings, SaveSettings, clientState, objects, log, debugLog);
         this.sessions = sessions;
-        partySessions = new PartySessionService(framework, party, playerState, data, sessions, settings, debugLog);
+        partySessions = new PartySessionService(framework, party, playerState, data, condition, sessions, settings, debugLog);
         probe = new CapabilityProbe(catalog, clientState, playerState, party, aetherytes, objects, condition, debugLog, log, Path.Combine(config, "probe-log.txt"));
 
         notices = new Notifier(chat, framework, settings, debugLog);
@@ -67,7 +67,8 @@ public sealed class Plugin : IDalamudPlugin
         var (aetheryteData, zoneFallback) = LuminaAetheryteSource.Load(data, catalog, log);
         debugLog.Add(DebugCategory.Capability, $"Aetherytes: {aetheryteData.Count} with positions, {zoneFallback.Count} zone fallbacks");
         express = new KittyExpressService(sessions, catalog, aetheryteData, zoneFallback, settings, SaveSettings, framework, clientState, condition, aetherytes, party, notices, debugLog);
-        lostKitty = new LostKittyService(sessions, express, settings, framework, clientState, objects, condition, party, notices, data, debugLog);
+        lostKitty = new LostKittyService(sessions, settings, framework, clientState, objects, condition, party, notices, data, debugLog);
+        partySessions.InTreasureDungeon = () => dungeon?.InTreasureDungeon == true;
         dungeon = new DungeonService(sessions, settings, framework, clientState, chat, notices, data, debugLog);
         economy = new EconomyService(sessions, settings, dungeon, express, inventory, framework, clientState, playerState, objects, data, notices, debugLog);
         mainWindow = new MainWindow(sessions, catalog, repository, settings, SaveSettings, party, detection, express, partySessions, lostKitty, dungeon, economy, ShowOverlay);

@@ -20,20 +20,51 @@ public sealed class TreasureContextTracker(TimeSpan grace)
     public static readonly TimeSpan DefaultGrace = TimeSpan.FromMinutes(3);
 
     private Guid? lastMap;
-    private bool lastInDungeon;
+    private bool inside;
     private DateTimeOffset lastActive = DateTimeOffset.MinValue;
 
     public TreasureContext Update(DateTimeOffset now, Guid? currentMapId, bool inTreasureDungeon, bool atTreasure, bool treasureState)
     {
+        // Still in the dungeon while the host already moved on to the next map: this is still the earlier map's dungeon.
+        if (inTreasureDungeon && inside) currentMapId = lastMap;
+        inside = inTreasureDungeon && currentMapId is not null;
         if (currentMapId is not null && (inTreasureDungeon || atTreasure || treasureState))
         {
             lastMap = currentMapId;
-            lastInDungeon = inTreasureDungeon;
             lastActive = now;
             return new TreasureContext(true, currentMapId, inTreasureDungeon);
         }
         // Grace: rolls still finishing, or the exit cutscene. Loot after leaving the dungeon isn't "in the dungeon".
         return lastMap is not null && now - lastActive <= grace ? new TreasureContext(true, lastMap, false) : TreasureContext.None;
+    }
+}
+
+/// <summary>
+/// At login the whole inventory arrives as "added" items (and all gil): none of that is loot. Changes count only once the
+/// same character has been in the world for a while. Zone changes don't start it over, so teleport fees aren't missed.
+/// </summary>
+public sealed class LoginSettle
+{
+    public static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
+
+    private string character = "";
+    private DateTimeOffset? since;
+
+    public bool Settled { get; private set; }
+
+    /// <param name="loggedIn">The character logged in, or empty while nobody is. Call every frame.</param>
+    /// <param name="inWorld">The character is there (not on the first loading screen).</param>
+    public void Update(DateTimeOffset now, string loggedIn, bool inWorld)
+    {
+        if (loggedIn != character || loggedIn.Length == 0)
+        {
+            character = loggedIn;
+            since = null;
+            Settled = false;
+        }
+        if (Settled || character.Length == 0) return;
+        if (!inWorld) since = null;
+        else if (now - (since ??= now) >= Wait) Settled = true;
     }
 }
 

@@ -97,7 +97,7 @@ public static class Leaderboards
         return new SessionData
         {
             SessionId = s.SessionId, Name = s.Name, StartedUtc = s.StartedUtc, EndedUtc = s.EndedUtc, IsSimulated = s.IsSimulated,
-            Participants = s.Participants,
+            Participants = s.Participants, FormerMembers = s.FormerMembers,
             Queue = s.Queue.Where(e => ids.Contains(e.Id)).ToList(),
             Decisions = s.Decisions.Where(d => ids.Contains(d.MapId)).ToList(),
             Loot = s.Loot.Concat(s.PrivateLoot).Where(r => ids.Contains(r.MapId)).ToList(),
@@ -113,14 +113,17 @@ public static class Leaderboards
         public long Gil, Value, Net, BestDrop;
     }
 
+    /// <param name="excluded">Left out altogether. Who left themselves out of one session (<see cref="SessionData.UnrankedKeys"/>) isn't counted for that one.</param>
     /// <param name="sessions">Already chosen for the period (and including the current one where it belongs).</param>
     /// <param name="price">Used for value, profit and best drop.</param>
     public static IReadOnlyList<BoardRow> Build(IEnumerable<SessionData> sessions, BoardCategory category, BoardFilter filter,
         PriceLookup price, IReadOnlySet<string> excluded, DateTimeOffset now)
     {
         var acc = new Dictionary<string, Acc>();
+        IReadOnlyCollection<string> unranked = [];
         Acc Get(string key, string name)
         {
+            if (unranked.Contains(key)) return new Acc(); // left themselves out that night: nothing of it counts
             if (!acc.TryGetValue(key, out var a)) acc[key] = a = new Acc();
             if (name.Length > 0) a.Name = name;
             return a;
@@ -129,6 +132,7 @@ public static class Leaderboards
         foreach (var raw in sessions)
         {
             var s = Filter(raw, filter);
+            unranked = raw.UnrankedKeys;
             foreach (var line in LuckStats.Lines(s))
             {
                 var a = Get(line.Key, line.Name);
@@ -150,10 +154,12 @@ public static class Leaderboards
                     a.Value += p.EstimatedValue + p.Sales;
                     a.Net += p.EstimatedNet;
                 }
-                foreach (var drop in report.TopDrops)
+                // Not the report's top drops: those are only the session's ten best.
+                foreach (var r in s.Loot.Concat(s.PrivateLoot).Where(r => !r.Removed && !r.IsGil))
                 {
-                    var a = Get(drop.Record.PlayerKey, "");
-                    a.BestDrop = Math.Max(a.BestDrop, drop.Value);
+                    if (ProfitCalculator.Value(r, price).Value is not { } value) continue;
+                    var a = Get(r.PlayerKey, "");
+                    a.BestDrop = Math.Max(a.BestDrop, value);
                 }
             }
             if (category == BoardCategory.LostKittyIncidents)

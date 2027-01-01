@@ -109,7 +109,9 @@ public sealed record TravelContext(
     Queue.TreasureLocation? Destination,
     int DestinationRevision,
     /// <summary>Breaks ties when deciding which instance the party is in.</summary>
-    string? HostKey);
+    string? HostKey,
+    /// <summary>Destination revisions start over in every session.</summary>
+    Guid SessionId = default);
 
 public sealed record MemberInput(
     string Key,

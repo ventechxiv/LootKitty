@@ -37,7 +37,7 @@ public static class LuckStats
     public static IReadOnlyList<LuckLine> Lines(SessionData d)
     {
         var lines = new List<LuckLine>();
-        foreach (var p in d.Participants)
+        foreach (var p in d.Everyone())
         {
             var doors = d.Decisions
                 .Where(x => !x.Cancelled && x.SelectorKey == p.Key && x.Result != DecisionResult.Pending)

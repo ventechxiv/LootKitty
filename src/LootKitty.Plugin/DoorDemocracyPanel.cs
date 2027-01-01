@@ -11,8 +11,10 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
 {
     private int newChoiceCount = 2;
     private int newFloor;
-    private int outcomeChoice = -1;
-    private int outcomeSelector = -1;
+    /// <summary>What the player picked in the outcome form; until then it follows the vote and the game's messages.</summary>
+    private int? outcomeChoice;
+    private string? outcomeSelector;
+    private bool selectorPicked;
     private Guid outcomeFor;
     private string message = "";
 
@@ -23,7 +25,7 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
             Theme.Hint("Start a session on the Dashboard first.");
             return;
         }
-        var now = DateTimeOffset.UtcNow;
+        var now = sessions.Now;
         var me = engine.Data.Participants.FirstOrDefault(p => p.IsLocalPlayer)?.Key;
         var active = engine.ActiveDecision;
 
@@ -46,7 +48,7 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
     public void DrawDashboard(SessionEngine engine, ISessionActions actions, float scale = 3f)
     {
         if (engine.ActiveDecision is not { } d) return;
-        var now = DateTimeOffset.UtcNow;
+        var now = sessions.Now;
         var t = Voting.Tally(d, now);
         if (t.Closed && now - (d.ClosedUtc ?? d.ClosesUtc) > TimeSpan.FromMinutes(1)) return;
         var me = engine.Data.Participants.FirstOrDefault(p => p.IsLocalPlayer)?.Key;
@@ -101,6 +103,8 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
         if (Voting.HasDecider(d.Mode))
             ImGui.TextColored(Theme.Dim, d.DeciderKey is { } k ? $"{(d.Mode == VotingMode.RotatingCaptain ? "Door captain" : "Decides")}: {Voting.NameOf(k)}" : "Nobody to decide: majority.");
 
+        // Running counts would give an anonymous vote away: shown once it is closed, like on the Dashboard.
+        var secret = d.Mode == VotingMode.Anonymous && !t.Closed;
         var total = (float)Math.Max(1, (d.ClosesUtc - d.OpenedUtc).TotalSeconds);
         if (!t.Closed)
         {
@@ -120,6 +124,7 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
                 Show(actions.CastVote(d.Id, i));
             if (t.Closed) ImGui.EndDisabled();
             if (isWinner || isMine) ImGui.PopStyleColor();
+            if (secret) continue;
             ImGui.SameLine();
             ImGui.ProgressBar(t.TotalVotes == 0 ? 0 : t.Counts[i] / (float)t.TotalVotes, new Vector2(140, 0), $"{t.Counts[i]} · {t.Percent(i):0}%");
             if (d.Mode != VotingMode.Anonymous)
@@ -136,7 +141,11 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
             ImGui.TextColored(Theme.Dim, "Voted: " + string.Join(", ", t.Voted.Select(Voting.NameOf)));
 
         ImGui.Spacing();
-        if (t.Winner is { } w)
+        if (secret)
+        {
+            ImGui.TextColored(Theme.Dim, "Anonymous vote: the result shows when voting closes.");
+        }
+        else if (t.Winner is { } w)
         {
             var label = t.Closed ? (settings.PlayfulMessages ? $"The kitties have spoken: {d.Choices[w]}!" : $"Result: {d.Choices[w]}") : $"Leading: {d.Choices[w]}";
             ImGui.TextColored(t.Closed ? Theme.Gold : Theme.Text, label);
@@ -161,41 +170,44 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
             ImGui.SameLine();
         }
         if (ImGui.SmallButton("Cancel vote")) Show(actions.CancelDecision(d.Id));
-        DrawOutcomeForm(engine, actions, d, t);
+        DrawOutcomeForm(engine, actions, d, secret ? null : t.Winner);
     }
 
-    private void DrawOutcomeForm(SessionEngine engine, ISessionActions actions, DoorDecision d, VoteTally t)
+    private void DrawOutcomeForm(SessionEngine engine, ISessionActions actions, DoorDecision d, int? winner)
     {
         if (outcomeFor != d.Id)
         {
             outcomeFor = d.Id;
-            outcomeChoice = t.Winner ?? -1;
-            outcomeSelector = -1;
+            outcomeChoice = null;
+            outcomeSelector = null;
+            selectorPicked = false;
         }
         var players = engine.Data.Participants;
-        if (outcomeSelector < 0 && dungeon.RecentSelector is { } recent) outcomeSelector = players.FindIndex(p => p.Key == recent);
+        var choice = outcomeChoice ?? winner ?? -1;
+        if (!selectorPicked && dungeon.RecentSelector is { } recent) outcomeSelector = recent; // kept: it is only remembered for two minutes
+        var opener = players.FirstOrDefault(p => p.Key == outcomeSelector);
 
         ImGui.Spacing();
         Theme.Heading("What happened?");
         ImGui.SetNextItemWidth(160);
-        if (ImGui.BeginCombo("Door opened##actual", outcomeChoice >= 0 && outcomeChoice < d.Choices.Count ? d.Choices[outcomeChoice] : "Not sure"))
+        if (ImGui.BeginCombo("Door opened##actual", choice >= 0 && choice < d.Choices.Count ? d.Choices[choice] : "Not sure"))
         {
-            if (ImGui.Selectable("Not sure", outcomeChoice < 0)) outcomeChoice = -1;
+            if (ImGui.Selectable("Not sure", choice < 0)) outcomeChoice = -1;
             for (var i = 0; i < d.Choices.Count; i++)
-                if (ImGui.Selectable(d.Choices[i], outcomeChoice == i)) outcomeChoice = i;
+                if (ImGui.Selectable(d.Choices[i], choice == i)) outcomeChoice = i;
             ImGui.EndCombo();
         }
         ImGui.SameLine();
         ImGui.SetNextItemWidth(160);
-        if (ImGui.BeginCombo("Opened by##selector", outcomeSelector >= 0 && outcomeSelector < players.Count ? players[outcomeSelector].Name : "Unattributed"))
+        if (ImGui.BeginCombo("Opened by##selector", opener?.Name ?? "Unattributed"))
         {
-            if (ImGui.Selectable("Unattributed", outcomeSelector < 0)) outcomeSelector = -1;
+            if (ImGui.Selectable("Unattributed", opener is null)) (outcomeSelector, selectorPicked) = (null, true);
             for (var i = 0; i < players.Count; i++)
-                if (ImGui.Selectable($"{players[i].Name}##sel{i}", outcomeSelector == i)) outcomeSelector = i;
+                if (ImGui.Selectable($"{players[i].Name}##sel{i}", opener == players[i])) (outcomeSelector, selectorPicked) = (players[i].Key, true);
             ImGui.EndCombo();
         }
-        int? actual = outcomeChoice >= 0 ? outcomeChoice : null;
-        var selector = outcomeSelector >= 0 && outcomeSelector < players.Count ? players[outcomeSelector].Key : null;
+        int? actual = choice >= 0 ? choice : null;
+        var selector = opener?.Key;
         if (ImGui.Button("It opened")) Show(actions.RecordOutcome(d.Id, actual, DecisionResult.Success, selector, false));
         ImGui.SameLine();
         if (ImGui.Button("It opened: final chamber")) Show(actions.RecordOutcome(d.Id, actual, DecisionResult.Success, selector, true));
@@ -254,7 +266,7 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
 
     // ---- History and luck -----------------------------------------------------------------------------------------
 
-    private static void DrawHistory(SessionEngine engine)
+    private void DrawHistory(SessionEngine engine)
     {
         var done = engine.Data.Decisions.Where(d => !d.Cancelled && d.Result != DecisionResult.Pending).Reverse().Take(10).ToList();
         Theme.Heading("Doors this session");
@@ -266,7 +278,7 @@ internal sealed class DoorDemocracyPanel(SessionController sessions, DungeonServ
         if (!ImGui.BeginTable("##doors", 5, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp)) return;
         foreach (var h in new[] { "Chamber", "Vote", "Opened", "By", "Result" }) ImGui.TableSetupColumn(h);
         ImGui.TableHeadersRow();
-        var now = DateTimeOffset.UtcNow;
+        var now = sessions.Now;
         foreach (var d in done)
         {
             var t = Voting.Tally(d, now);

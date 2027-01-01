@@ -16,7 +16,7 @@ internal sealed class Notifier : IDisposable
     private readonly IFramework framework;
     private readonly LootKittySettings settings;
     private readonly DebugLog log;
-    private readonly NoticeQueue queue = new(TimeProvider.System, TimeSpan.FromSeconds(2));
+    private readonly NoticeQueue queue = new(Steady.Clock, TimeSpan.FromSeconds(2));
 
     public Notifier(IChatGui chat, IFramework framework, LootKittySettings settings, DebugLog log)
     {

@@ -71,6 +71,17 @@ public sealed class SessionData
     public List<LootKitty.Core.Economy.ExpenseRecord> PrivateExpenses { get; set; } = [];
     /// <summary>This PC's note of players who left themselves out of rankings (from their status), so history boards respect it.</summary>
     public List<string> UnrankedKeys { get; set; } = [];
+    /// <summary>This PC's characters in a finished session, also when they had left it before the end.</summary>
+    public List<string> OwnerKeys { get; set; } = [];
+    public IEnumerable<string> MyKeys() => Participants.Where(p => p.IsLocalPlayer).Select(p => p.Key).Union(OwnerKeys);
+    /// <summary>Ids of maps taken out of the queue. The relay never accepts an id twice, so they can't be used again.</summary>
+    public List<Guid> RemovedMapIds { get; set; } = [];
+    /// <summary>Players with LootKitty who left: what they did still counts in statistics and the recap.</summary>
+    public List<SnapshotParticipant> FormerMembers { get; set; } = [];
+
+    /// <summary>Everyone who took part: the players now, then those who left.</summary>
+    public IEnumerable<SnapshotParticipant> Everyone() =>
+        Participants.Select(p => new SnapshotParticipant(p.Name, p.World)).Concat(FormerMembers).Distinct();
 
     public TimeSpan Duration(DateTimeOffset now) => (EndedUtc ?? now) - StartedUtc;
 }
@@ -87,4 +98,13 @@ public sealed class SyncInfo
     public string? Token { get; set; }
     /// <summary>Last relay event applied to this copy of the session.</summary>
     public long LastSeq { get; set; }
+    /// <summary>When that event happened (the relay's time).</summary>
+    public DateTimeOffset? LastEventUtc { get; set; }
+    /// <summary>Changes the relay hasn't confirmed yet, so a reload while offline doesn't lose them.</summary>
+    public List<SavedCommand> Pending { get; set; } = [];
+    /// <summary>Host: the session still to be shared, until it has been sent.</summary>
+    public SessionSnapshot? Import { get; set; }
 }
+
+/// <param name="Utc">When it was done: it may only count much later (the relay was out of reach).</param>
+public sealed record SavedCommand(string CommandId, string Op, string Frame, DateTimeOffset? Utc = null);

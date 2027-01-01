@@ -25,13 +25,12 @@ internal sealed class MapDetectionService : IDisposable
     private readonly LootKittySettings settings;
     private readonly DebugLog log;
     private DateTime nextCheck;
+    /// <summary>Reading failed: off until the plugin is reloaded or the setting is turned off and on. The setting itself stays the player's.</summary>
+    private bool broken;
     private string lastSeen = "";
-    // Rank of the deciphered map already handled this holding; cleared when the key item goes away (map used or
-    // discarded). Stops a removed or skipped map from being added back every second.
-    private uint handledRank;
-    // The session object the above applies to. Compared by reference, not id: a shared session keeps the id of the
-    // local session it came from, but it is a new queue that has never seen the map.
-    private object? handledData;
+    /// <summary>Per character: an alt's empty pockets don't mean the main's map was dug up.</summary>
+    private readonly Dictionary<string, HeldMap> heldBy = [];
+    private (object Data, Guid Map, TreasureLocation Location, DateTime Until)? sentSpot;
 
     public MapDetectionService(IFramework framework, IClientState clientState, ICondition condition, Notifier notices,
         SessionController sessions, TreasureCatalog catalog, LootKittySettings settings, DebugLog log)
@@ -56,21 +55,32 @@ internal sealed class MapDetectionService : IDisposable
 
     private void OnUpdateCore(IFramework _)
     {
-        var now = DateTime.UtcNow;
+        var now = Steady.Now;
         if (now < nextCheck) return;
         nextCheck = now + Interval;
 
-        if (!settings.AutoAddMyMaps || !clientState.IsLoggedIn || condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51]) return;
+        if (!settings.AutoAddMyMaps)
+        {
+            broken = false;
+            heldBy.Clear();
+        }
+        if (!settings.AutoAddMyMaps || broken || !sessions.Settled || !clientState.IsLoggedIn || condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51]) return;
         var engine = sessions.Engine;
-        if (engine is not { IsActive: true }) return;
+        if (engine is not { IsActive: true } || !sessions.IsMine)
+        {
+            SeeOutside();
+            if (engine is { IsActive: true }) Status = $"This session belongs to {engine.Data.Participants.First(p => p.IsLocalPlayer).Name}."; // on an alt: its maps aren't theirs
+            return;
+        }
         var me = engine.Data.Participants.FirstOrDefault(p => p.IsLocalPlayer);
         if (me is null) return;
 
         try
         {
             var rank = HeldMapReader.Read(catalog);
-            if (rank is null || rank.RankId != handledRank || !ReferenceEquals(engine.Data, handledData)) handledRank = 0;
-            handledData = engine.Data;
+            if (!heldBy.TryGetValue(sessions.LocalKey, out var held)) heldBy[sessions.LocalKey] = held = new HeldMap();
+            var expected = sessions.Expected!.Data;
+            held.See(engine.Data, rank, expected);
             if (rank is null)
             {
                 Status = "No deciphered map held.";
@@ -88,9 +98,21 @@ internal sealed class MapDetectionService : IDisposable
                 ? $"Holding {rank.ShortName}. Open it from Key Items to read the spot."
                 : $"Holding {rank.ShortName}: {location.ZoneName} {location.CoordinateText}";
 
-            var result = MapAutoFill.OnMapHeld(engine.Data, sessions.Actions!, me.Name, rank, location, allowAdd: handledRank == 0);
-            handledRank = rank.RankId;
+            // Over the relay (or offline) the spot takes a while to show up in the queue: don't send it again every second.
+            if (sentSpot is { } s)
+            {
+                var waiting = location == s.Location && ReferenceEquals(engine.Data, s.Data)
+                    && engine.Data.Queue.FirstOrDefault(e => e.Id == s.Map) is { IsFinished: false } queued && queued.Location != s.Location
+                    && (now < s.Until || sessions.Sync is { PendingCount: > 0 });
+                if (waiting) return;
+                sentSpot = null;
+            }
+
+            var result = MapAutoFill.OnMapHeld(expected, sessions.Actions!, me.Name, rank, location, held.AllowAdd(location), held.Used);
+            held.Done(rank, result);
             if (result.Action == AutoFillAction.None) return;
+            if (location is not null && result is { Action: AutoFillAction.LocationSet or AutoFillAction.LocationCorrected, Entry: { } entry })
+                sentSpot = (engine.Data, entry.Id, location, now + TimeSpan.FromSeconds(15));
             log.Add(DebugCategory.MapDetection, $"{result.Action}: {result.Message}");
             sessions.LastMessage = result.Message;
             notices.Post("autofill:" + result.Action, result.Message, TimeSpan.FromSeconds(5));
@@ -100,7 +122,21 @@ internal sealed class MapDetectionService : IDisposable
             // A game update changed something we read: stop guessing, keep the plugin running.
             Status = "Map detection unavailable (see debug log).";
             log.Add(DebugCategory.MapDetection, "Detection failed: " + ex.Message);
-            settings.AutoAddMyMaps = false;
+            broken = true;
+        }
+    }
+
+    private void SeeOutside()
+    {
+        if (!heldBy.TryGetValue(sessions.LocalKey, out var held)) return;
+        try
+        {
+            held.SeeOutside(HeldMapReader.Read(catalog));
+        }
+        catch (Exception ex)
+        {
+            log.Add(DebugCategory.MapDetection, "Detection failed: " + ex.Message);
+            broken = true;
         }
     }
 

@@ -39,6 +39,7 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
   with LootKitty becomes a member and no longer counts twice.
 - `welcome.reset` is true when the token was not recognised, `lastSeq` is 0, or `lastSeq` is beyond the log (e.g. a
   room that was deleted and recreated).
+- A connection belongs to one member: a second `hello` on it is `invalid`.
 - Errors answering a `hello` (`not_found`, `full`, `taken`, `invalid`, `quota`) end the client's attempt; it does not retry.
 
 `command`:
@@ -81,7 +82,7 @@ run the vectors in `protocol/test-vectors.json` so the two sides cannot drift ap
 | `queue.mode` | host | `{ "mode" }` | host only |
 | `queue.advance` | host | `{ "hostOverride": bool }` | host only |
 | `state.set` | host | `{ "to", "force": bool, "reason" }` | host only |
-| `participant.add` | host | `{ "name", "world" }` (player without LootKitty) | host only; room not full |
+| `participant.add` | host | `{ "name", "world" }` (player without LootKitty) | host only; name not blank and not in the session yet (`invalid`); room not full |
 | `participant.remove` | host | `{ "key" }` | host only |
 | `participant.move` | host | `{ "from", "to" }` | host only |
 | `host.transfer` | host | `{ "memberId" }` | host only; target is a member. Stored and broadcast as `host.change` (with the commandId) |
@@ -105,10 +106,12 @@ remaining member is promoted at once.
 
 Rules the relay applies to every command:
 - A `commandId` already in the log is ignored (the client got the event through `welcome` or `resync`).
+- After `session.end`, only `member.leave` is accepted (`invalid`).
 - Before `session.import`, only `session.import` and `member.leave` are accepted (`invalid`).
 - Map ids are never reused, even after `map.remove`. Clients derive the id of an auto-added map from
-  session id, owner, map type and how many such maps the owner finished, so adding the same held map twice is one map.
-- At most 10,000 events per session (`quota`); start a new session after that.
+  session id, owner, map type and a count (starting at how many such maps the owner finished, skipping ids that are or
+  were in the queue), so adding the same held map twice is one map and a removed map can be added again.
+- At most 10,000 events per session (`quota`); after that only `session.end` and `member.leave` work. Start a new session.
 - Client-side rules (allowed state changes, the 8-player cap, a map being run) are checked when applying, identically
   on every client: an event that fails there changes nothing anywhere.
 
@@ -129,7 +132,7 @@ it. What actually happened is recorded separately (`decision.outcome`) and never
 Each client reports where its player is, so the party panel can show who has arrived and who took a wrong turn.
 
 - Status: `{ "territory": number|null, "instance": number|null, "distance": "Unknown|AtTreasure|Near|Far", "flags": [...], "tracked": bool, "stats": bool, "ranked": bool }`.
-  Flags: `Loading`, `Teleporting`, `Casting`, `InCombat`, `InCutscene`, `BoundByDuty`, `Occupied`, `InTreasureDungeon`.
+  Empty unless the player shares their zone. Flags: `Loading`, `Teleporting`, `Casting`, `InCombat`, `InCutscene`, `BoundByDuty`, `Occupied`, `InTreasureDungeon`.
 - Privacy: `territory`/`instance` are null unless the player shares their zone; `distance` is a bucket (≤ 25 yalms,
   ≤ 150, farther) and only sent when the player shares position; never a position. `tracked: false`: the player opted
   out (shown as "location unknown", never lost). `stats: false`: no incidents are recorded for them. `ranked: false`: left out of awards and rankings on every screen.
@@ -154,16 +157,19 @@ All three are `POST` with a JSON body; `{partyKey}` is 64 lower-case hex charact
   it expires 15 minutes after the last refresh. The host refreshes every 5 minutes and when the roster or leader changes.
 - `/v1/party/{partyKey}/lookup` `{ "member": memberHash }` → `{ "code" }` if there is a live entry and the hash is on
   its roster, else `404`. Clients ask every 20 s for 5 minutes after their party changed, then every minute until
-  30 minutes, then every 3 minutes, and only while in a party without a session.
-- `/v1/party/{partyKey}/unregister` `{ "code", "token" }`: the host, or anyone once the session ended.
-- A session that ended (`session.end`) accepts no more joins (`not_found`).
+  30 minutes, then every 3 minutes, and only while in a party without a session, and only after the player allowed
+  multiplayer.
+- `/v1/party/{partyKey}/unregister` `{ "code", "token" }`: the host; anyone once the session ended; anyone
+  who was in it once it has no host (everybody left).
+- A session that ended (`session.end`) accepts no more joins (`not_found`). A member reconnecting with their token still
+  gets `welcome` with the events they missed, `session.end` included.
 
 ## Loot and profit
 
 Each player's LootKitty records only its own player's loot, from that player's inventory changes at a treasure map,
 so nothing is counted twice. Loot is sent only while the player has "Share my loot with the party" on; otherwise it
 stays on that PC (`PrivateLoot`, `PrivateExpenses`, never part of the shared state) and is sent later, one record at a
-time, if the player turns sharing on. Market prices (Universalis) are looked up by each client and never sent; profit
+time, if the player turns sharing on. Turned off, whatever wasn't sent yet stays on that PC. Market prices (Universalis) are looked up by each client and never sent; profit
 is worked out on each client.
 
 ## Privacy

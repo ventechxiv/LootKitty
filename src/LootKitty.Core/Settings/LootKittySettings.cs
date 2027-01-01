@@ -16,6 +16,10 @@ public sealed class LootKittySettings
     public bool MultiplayerConsent { get; set; }
     /// <summary>Relay address (http/https). Empty: the one built into this version.</summary>
     public string RelayUrl { get; set; } = "";
+    /// <summary>The offer to look for the party's session was answered with "Not now": don't bring it up again by itself.</summary>
+    public bool PartyOfferDeclined { get; set; }
+    /// <summary>Sessions a character left (character and code), so the automatic join leaves them out for a day, also after a restart.</summary>
+    public Dictionary<string, DateTime> LeftSessions { get; set; } = [];
     /// <summary>In a party: starting a session makes it multiplayer, and party members join it without a code.</summary>
     public bool AutoPartySessions { get; set; } = true;
     /// <summary>Share position relative to the treasure with the session (Phase 4). Zone sharing is separate.</summary>
@@ -99,7 +103,20 @@ public sealed class SettingsStore(string path)
 {
     private static readonly IReadOnlyDictionary<int, JsonFileStore.Migration> Migrations = new Dictionary<int, JsonFileStore.Migration>();
 
-    public LoadResult<LootKittySettings> Load() => JsonFileStore.Load(path, LootKittySettings.CurrentSchema, Migrations, () => new LootKittySettings());
+    private bool busy;
 
-    public void Save(LootKittySettings settings) => JsonFileStore.Save(path, settings);
+    public LoadResult<LootKittySettings> Load()
+    {
+        var r = JsonFileStore.Load(path, LootKittySettings.CurrentSchema, Migrations, () => new LootKittySettings());
+        busy = r.Status is LoadStatus.Busy or LoadStatus.TooNew;
+        return r;
+    }
+
+    public void Save(LootKittySettings settings)
+    {
+        // The player's own settings couldn't be read: keep them, don't replace them with defaults.
+        if (busy) JsonFileStore.KeepAside(path);
+        busy = false;
+        JsonFileStore.Save(path, settings);
+    }
 }

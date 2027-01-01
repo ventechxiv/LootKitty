@@ -17,6 +17,8 @@ export interface RoomView {
   members: MemberInfo[];
   /** Every map id ever added (lower-case) → owner name. Ids are never reused. */
   mapOwners: Map<string, string>;
+  /** session.end was accepted: nothing changes any more. */
+  ended?: boolean;
   /** "Name@World" of players added by hand (no LootKitty). */
   manualPlayers: string[];
 }
@@ -45,6 +47,11 @@ const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const activeMembers = (room: RoomView) => room.members.filter((m) => !m.left);
 export const playerCount = (room: RoomView) => activeMembers(room).length + room.manualPlayers.length;
 
+/** "Name@World" of everyone in the session. */
+export const playerKeys = (room: RoomView) => [...activeMembers(room).map((m) => `${m.name}@${m.world}`), ...room.manualPlayers];
+/** "Name@World" a participant.add is about. */
+export const addedKey = (args: Record<string, unknown>) => `${str(args.name)?.trim() ?? ""}@${str(args.world)?.trim() ?? ""}`;
+
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const optGuid = (v: unknown) => v === null || v === undefined || (typeof v === "string" && GUID.test(v));
 const optBool = (v: unknown) => v === undefined || typeof v === "boolean";
@@ -58,6 +65,7 @@ export function check(room: RoomView, actor: string, op: string, args: Record<st
   if (!member) return "forbidden";
   if (!CLIENT_OPS.has(op)) return op === "member.join" || op === "host.change" ? "forbidden" : "invalid";
   const host = actor === room.hostId;
+  if (room.ended && op !== "member.leave") return "invalid";
   if (!room.imported && op !== "session.import" && op !== "member.leave") return "invalid";
 
   switch (op) {
@@ -88,7 +96,9 @@ export function check(room: RoomView, actor: string, op: string, args: Record<st
       return host ? null : "forbidden";
     case "participant.add":
       if (!host) return "forbidden";
-      if (!str(args.name)) return "invalid";
+      if (!str(args.name)?.trim()) return "invalid";
+      // Clients refuse a player who is already there; counting them anyway would fill the session with nobody.
+      if (playerKeys(room).includes(addedKey(args))) return "invalid";
       return playerCount(room) >= MAX_PLAYERS ? "full" : null;
     case "participant.remove":
       if (!host) return "forbidden";

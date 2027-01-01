@@ -29,7 +29,6 @@ public static class OverlayModes
         if (d.State is SessionState.Idle or SessionState.SessionCompleted) return OverlayMode.NoSession;
         var vote = d.Decisions.LastOrDefault(x => x.IsActive);
         if (vote is not null && (!vote.IsClosed(now) || now - (vote.ClosedUtc ?? vote.ClosesUtc) <= VoteResultTime)) return OverlayMode.Vote;
-        if (d.State == SessionState.DungeonDecision) return OverlayMode.Vote;
         // Marking the map done doesn't change the state (that follows the zone), so a finished current map shows its rewards.
         var current = d.CurrentEntryId is { } id ? d.Queue.FirstOrDefault(e => e.Id == id) : null;
         var currentDone = current?.Status is MapStatus.Completed or MapStatus.Skipped;

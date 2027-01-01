@@ -32,7 +32,7 @@ public class Phase7Tests
         clock.Advance(TimeSpan.FromSeconds(31));
         Assert.Equal(OverlayMode.Vote, OverlayModes.For(e.Data, clock.Now)); // the result stays a minute
         clock.Advance(OverlayModes.VoteResultTime);
-        Assert.Equal(OverlayMode.Vote, OverlayModes.For(e.Data, clock.Now)); // still deciding until the door is recorded
+        Assert.Equal(OverlayMode.Treasure, OverlayModes.For(e.Data, clock.Now)); // the vote has nothing more to show, recorded or not
         Assert.True(e.RecordOutcome(vote, 1, DecisionResult.Success, Nyx, false, Nyx).Ok);
         Assert.Equal(OverlayMode.Treasure, OverlayModes.For(e.Data, clock.Now));
 

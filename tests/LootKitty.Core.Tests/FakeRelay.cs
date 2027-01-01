@@ -45,6 +45,7 @@ internal sealed class FakeRelay
     public Dictionary<string, string> MapOwners { get; } = [];
     public List<string> ManualPlayers { get; } = [];
     public bool Imported { get; set; }
+    public bool Ended { get; set; }
     /// <summary>Like the relay's MAX_WELCOME_EVENTS, but counted in events.</summary>
     public int WelcomeEvents { get; set; } = int.MaxValue;
     /// <summary>On: 20 commands per 10 s and connection, like the real relay.</summary>
@@ -63,6 +64,7 @@ internal sealed class FakeRelay
         if (member is null) return "forbidden";
         if (!ClientOps.Contains(op)) return op is Ops.MemberJoin or Ops.HostChange ? "forbidden" : "invalid";
         var host = actor == HostId;
+        if (Ended && op != Ops.MemberLeave) return "invalid";
         if (!Imported && op is not (Ops.SessionImport or Ops.MemberLeave)) return "invalid";
 
         switch (op)
@@ -85,7 +87,12 @@ internal sealed class FakeRelay
             case Ops.MapMove or Ops.QueueMode or Ops.QueueAdvance or Ops.StateSet or Ops.ParticipantMove or Ops.SessionEnd:
                 return host ? null : "forbidden";
             case Ops.ParticipantAdd:
-                return !host ? "forbidden" : Active.Count() + ManualPlayers.Count >= 8 ? "full" : null;
+            {
+                if (!host) return "forbidden";
+                var key = $"{args["name"]?.GetValue<string>().Trim()}@{args["world"]?.GetValue<string>().Trim()}";
+                if (key.StartsWith('@') || ManualPlayers.Contains(key) || Active.Any(m => m.Key == key)) return "invalid";
+                return Active.Count() + ManualPlayers.Count >= 8 ? "full" : null;
+            }
             case Ops.ParticipantRemove:
                 return !host ? "forbidden" : ManualPlayers.Contains(args["key"]?.GetValue<string>() ?? "") ? null : "invalid";
             case Ops.MemberLeave:
@@ -260,7 +267,10 @@ internal sealed class FakeRelay
                 MapOwners[args["id"]!.GetValue<string>().ToLowerInvariant()] = args["owner"]!.GetValue<string>();
                 break;
             case Ops.ParticipantAdd:
-                ManualPlayers.Add($"{args["name"]}@{args["world"]}");
+                ManualPlayers.Add($"{args["name"]!.GetValue<string>().Trim()}@{args["world"]?.GetValue<string>().Trim()}");
+                break;
+            case Ops.SessionEnd:
+                Ended = true;
                 break;
             case Ops.ParticipantRemove:
                 ManualPlayers.Remove(args["key"]!.GetValue<string>());

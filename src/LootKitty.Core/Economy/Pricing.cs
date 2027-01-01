@@ -128,6 +128,12 @@ public sealed class PriceBook(TimeProvider clock)
         return list;
     }
 
+    /// <summary>The request failed: these may be asked for again as soon as the caller's own wait is over.</summary>
+    public void Failed(IEnumerable<uint> ids)
+    {
+        foreach (var id in ids) requested.Remove(id);
+    }
+
     public MarketItem? Get(uint itemId) => items.GetValueOrDefault(itemId);
 
     /// <summary>

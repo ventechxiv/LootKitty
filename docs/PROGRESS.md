@@ -331,5 +331,21 @@ In-game checks:
 3. Host: Next map, then enter the treasure dungeon without setting a state. The Dashboard says inside; after leaving, Next map works.
 4. `/lk changelog` lists every version.
 
+## Repeated audit, A17–A22 (released as 0.5.3.0 for testing 2027-01-01; see docs/AUDIT.md)
+
+325 C# tests (with the eight-client run against a local relay) and 124 relay tests pass. Nothing checked in game yet. The
+relay changed too (a member who was offline at the end gets the missed events, among others) and needs a redeploy; new and
+old clients work with both versions.
+
+In-game checks:
+1. Log in with a session still running: nothing from the bags appears under Profit.
+2. At a retainer while the party fights, or after the dungeon: nothing is added as loot. Treasure loot still is.
+3. Dig up a map, decipher the next one of the same type before Next map: both are in the queue.
+4. End the session after the last map without Next map: the tick box is there and the recap counts the map.
+5. Log in on an alt with the main's session open: the alt's loot and maps stay out of it.
+6. A roulette with a session running: nobody from the duty joins it.
+7. Host at the title screen for over a minute: someone else becomes host; logging in again reconnects.
+8. Map Queue tab: a queued map without a spot can be given one.
+
 ## Pending
 - In-game check of the fixes: stop sharing mid-session, then add a map and end the session; pull the network cable for two minutes and see it reconnect.

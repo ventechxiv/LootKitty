@@ -13,6 +13,8 @@ public enum LoadStatus
     TooNew,
     /// <summary>Unreadable. Moved aside as <c>.corrupt-*</c>; a fresh default is used.</summary>
     Corrupt,
+    /// <summary>Another program held the file (backup, virus scanner). Left untouched; a fresh default is used for now.</summary>
+    Busy,
 }
 
 public sealed record LoadResult<T>(T Value, LoadStatus Status, string Message);
@@ -38,15 +40,21 @@ public static class JsonFileStore
         JsonObject? doc;
         try
         {
-            doc = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+            doc = JsonNode.Parse(ReadPatiently(path)) as JsonObject;
         }
-        catch (Exception ex) when (ex is JsonException or IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new(createDefault(), LoadStatus.Busy, $"{Path.GetFileName(path)} can't be read right now ({ex.Message})");
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
         {
             return new(createDefault(), LoadStatus.Corrupt, MoveAside(path, ex.Message));
         }
         if (doc is null) return new(createDefault(), LoadStatus.Corrupt, MoveAside(path, "not a JSON object"));
 
-        var version = doc["SchemaVersion"]?.GetValue<int>() ?? 1;
+        var version = 1;
+        if (doc["SchemaVersion"] is { } v && (v is not JsonValue number || !number.TryGetValue(out version)))
+            return new(createDefault(), LoadStatus.Corrupt, MoveAside(path, "SchemaVersion is not a number"));
         if (version > currentSchema)
             return new(createDefault(), LoadStatus.TooNew, $"{Path.GetFileName(path)} is schema {version}; this build reads up to {currentSchema}. File left untouched.");
 
@@ -73,12 +81,54 @@ public static class JsonFileStore
         }
     }
 
-    public static void Save<T>(string path, T value)
+    /// <exception cref="IOException">It couldn't be written, whatever the reason.</exception>
+    public static void Save<T>(string path, T value) => AsIo(() =>
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var tmp = path + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(value, Options));
         File.Move(tmp, path, overwrite: true);
+    });
+
+    /// <exception cref="IOException">It couldn't be deleted, whatever the reason.</exception>
+    public static void Delete(string path) => AsIo(() =>
+    {
+        if (File.Exists(path)) File.Delete(path);
+    });
+
+    /// <summary>Keeps a file that couldn't be read under another name, before a new one takes its place.</summary>
+    public static void KeepAside(string path) => AsIo(() =>
+    {
+        if (File.Exists(path)) File.Move(path, $"{path}.unread-{DateTime.UtcNow:yyyyMMddHHmmss}", overwrite: true);
+    });
+
+    /// <summary>Windows reports a locked or protected file in two ways; callers only need one.</summary>
+    private static void AsIo(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new IOException(ex.Message, ex);
+        }
+    }
+
+    /// <summary>A backup or virus scanner holds a file for a moment only: try a few times before giving up.</summary>
+    private static string ReadPatiently(string path)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return File.ReadAllText(path);
+            }
+            catch (Exception ex) when (attempt < 5 && (ex is IOException or UnauthorizedAccessException))
+            {
+                Thread.Sleep(50);
+            }
+        }
     }
 
     private static string MoveAside(string path, string reason)
@@ -89,7 +139,7 @@ public static class JsonFileStore
             File.Move(path, aside, overwrite: true);
             return $"{Path.GetFileName(path)} unreadable ({reason}); kept as {Path.GetFileName(aside)}";
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return $"{Path.GetFileName(path)} unreadable ({reason})";
         }

@@ -130,8 +130,12 @@ public sealed class SyncConnection : IDisposable
                 connectTimeout.CancelAfter(TimeSpan.FromSeconds(15));
                 await transport.ConnectAsync(uri, connectTimeout.Token).ConfigureAwait(false);
                 connected = true;
-                outbox = channel;
-                inbound.Enqueue(session.OnConnected);
+                inbound.Enqueue(() =>
+                {
+                    // Only now: a command sent before the session knows it has a new connection would overtake the hello.
+                    outbox = channel;
+                    session.OnConnected();
+                });
 
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
                 var sender = SendLoopAsync(transport, channel.Reader, linked);
@@ -142,7 +146,8 @@ public sealed class SyncConnection : IDisposable
                     if (text is null) break;
                     // Only a relay that lets us in counts as working; connecting and being dropped again must back off.
                     if (backoff > FirstBackoff && text.Contains("\"type\":\"welcome\"", StringComparison.Ordinal)) backoff = FirstBackoff;
-                    inbound.Enqueue(() => session.OnMessage(text));
+                    var arrived = System.Diagnostics.Stopwatch.GetTimestamp(); // the game can hang on a loading screen before Pump gets to it
+                    inbound.Enqueue(() => session.OnMessage(text, System.Diagnostics.Stopwatch.GetElapsedTime(arrived)));
                 }
                 linked.Cancel();
                 await sender.ConfigureAwait(false);

@@ -1,7 +1,7 @@
 // One multiplayer session: orders commands into an event log, checks permissions, keeps members and the host.
 // No Cloudflare APIs here, so it runs in plain unit tests; the Durable Object (do.ts) supplies storage and sockets.
 
-import { activeMembers, check, cleanStatus, ErrorCode, MAX_PLAYERS, MemberInfo, playerCount, RoomView, TravelStatus } from "./rules";
+import { activeMembers, addedKey, check, cleanStatus, ErrorCode, MAX_PLAYERS, MemberInfo, playerCount, RoomView, TravelStatus } from "./rules";
 
 export const MAX_FRAME = 16 * 1024;
 export const MAX_IMPORT_FRAME = 64 * 1024;
@@ -95,13 +95,23 @@ export class Room implements RoomView {
   mapOwners: Map<string, string>;
   manualPlayers: string[];
   private readonly rate = new WeakMap<Conn, number[]>();
+  /** The last activity known to be in storage (not the one in memory: with steady use that would never be saved). */
+  private savedActivity: number;
   private readonly lastNudge = new Map<string, number>();
 
   constructor(private readonly store: Store, private readonly env: Env) {
     this.meta = store.loadMeta();
+    this.savedActivity = this.meta?.lastActivity ?? 0;
     this.members = store.loadMembers();
     this.mapOwners = store.loadMaps();
     this.manualPlayers = store.loadManual();
+    // A socket can vanish without a close event (e.g. the relay was redeployed). Without a time of leaving, its member
+    // would stay host and keep their place forever.
+    for (const m of this.members) {
+      if (m.left || m.disconnectedUtc !== null || this.isConnected(m.memberId)) continue;
+      m.disconnectedUtc = env.now();
+      store.saveMember(m);
+    }
   }
 
   get exists() { return this.meta !== null; }
@@ -115,6 +125,17 @@ export class Room implements RoomView {
     if (!this.meta || this.meta.ended || !this.meta.hostId) return false;
     const hash = await this.env.hash(token);
     return this.members.some((m) => !m.left && m.memberId === this.meta!.hostId && m.tokenHash === hash);
+  }
+
+  /**
+   * The host may take the session out of the party directory; so may anyone once it is over, and whoever was in it once
+   * nobody hosts it any more (the last player leaves first and takes it out of the directory after that).
+   */
+  async canUnregister(token: string): Promise<boolean> {
+    if (!this.meta || this.meta.ended) return true;
+    if (this.meta.hostId) return this.isHost(token);
+    const hash = await this.env.hash(token);
+    return this.members.some((m) => m.tokenHash === hash);
   }
 
   /** Creates the room. False if it already exists (code collision: pick another code). */
@@ -212,11 +233,7 @@ export class Room implements RoomView {
   // ---- hello -------------------------------------------------------------------------------------------------------
 
   private async hello(conn: Conn, msg: Record<string, unknown>): Promise<void> {
-    if (this.meta!.ended) {
-      this.error(conn, null, "not_found", "That session has ended");
-      conn.close(4404, "ended");
-      return;
-    }
+    if (conn.memberId) return this.error(conn, null, "invalid", "Already said hello");
     const name = str(msg.name)?.trim() ?? "";
     const world = str(msg.world)?.trim() ?? "";
     if (!name || name.length > 32 || world.length > 32) return this.error(conn, null, "invalid", "Name required (32 characters at most)");
@@ -227,8 +244,10 @@ export class Room implements RoomView {
     const hash = token ? await this.env.hash(token) : null;
     const freshToken = this.env.newToken();
     const freshHash = await this.env.hash(freshToken);
-    if (!this.env.connections().includes(conn)) return; // gone while waiting
-    if (!this.meta || this.meta.ended) {
+    if (!this.env.connections().includes(conn) || conn.memberId) return; // gone, or a second hello got in first, while waiting
+    // A member who was offline when it ended still gets what they missed, the end included.
+    const missedTheEnd = hash !== null && activeMembers(this).some((m) => (m as Member).tokenHash === hash);
+    if (!this.meta || (this.meta.ended && !missedTheEnd)) {
       this.error(conn, null, "not_found", "That session has ended");
       conn.close(4404, "ended");
       return;
@@ -359,7 +378,8 @@ export class Room implements RoomView {
     const args = (typeof msg.args === "object" && msg.args !== null && !Array.isArray(msg.args) ? msg.args : {}) as Record<string, unknown>;
     const code = check(this, actor, op, args);
     if (code) return this.error(conn, commandId, code, `${op} refused: ${code}`);
-    if (this.store.lastSeq() + 2 > MAX_EVENTS) return this.error(conn, commandId, "quota", "Session log is full; start a new session");
+    // A full log can still be ended and left.
+    if (op !== "session.end" && op !== "member.leave" && this.store.lastSeq() + 2 > MAX_EVENTS) return this.error(conn, commandId, "quota", "Session log is full; start a new session");
 
     this.touch(this.env.now());
     switch (op) {
@@ -383,7 +403,7 @@ export class Room implements RoomView {
         this.saveMap(str(args.id)!.toLowerCase(), str(args.owner)!);
         break;
       case "participant.add":
-        this.manualPlayers.push(`${str(args.name)!.trim()}@${(str(args.world) ?? "").trim()}`);
+        this.manualPlayers.push(addedKey(args));
         this.store.saveManual(this.manualPlayers);
         break;
       case "participant.remove":
@@ -466,9 +486,10 @@ export class Room implements RoomView {
 
   /** Activity is saved at most hourly: it only matters for deleting rooms idle for 12 h, and each write counts against the free plan. */
   private touch(now: number): void {
-    const stale = now - this.meta!.lastActivity > 60 * 60 * 1000;
     this.meta!.lastActivity = now;
-    if (stale) this.store.saveMeta(this.meta!);
+    if (now - this.savedActivity <= 60 * 60 * 1000) return;
+    this.savedActivity = now;
+    this.store.saveMeta(this.meta!);
   }
 
   private append(commandId: string | null, actor: string, op: string, args: unknown): StoredEvent {

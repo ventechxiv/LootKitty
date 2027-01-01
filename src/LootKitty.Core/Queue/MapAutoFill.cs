@@ -17,6 +17,68 @@ public enum AutoFillAction
 public sealed record AutoFillResult(AutoFillAction Action, QueueEntry? Entry, string Message);
 
 /// <summary>
+/// The deciphered map the player holds, and whether it was dealt with: a map the player removed or skipped must not come
+/// back every second. A map first recognised only by its type may turn out to be the next one of that type once it is
+/// opened (the one in the queue isn't marked done yet): that one may still be added.
+/// </summary>
+public sealed class HeldMap
+{
+    private uint rank;
+    // By reference, not id: a shared session keeps the id of the local session it came from, but its queue has never seen the map.
+    private SessionData? data;
+    private SessionData? shown;
+    private Guid? byType;
+    private Guid? entry;
+    private bool unwanted;
+    private readonly HashSet<Guid> used = [];
+
+    /// <summary>Queued maps whose key item is gone (dug up, usually): a map held now is never one of these.</summary>
+    public IReadOnlySet<Guid> Used => used;
+
+    /// <summary>Call first, with what is held now (null: nothing).</summary>
+    /// <param name="expected">The session with our waiting changes, if different.</param>
+    public void See(SessionData d, TreasureRank? held, SessionData? expected = null)
+    {
+        shown = expected ?? d;
+        // Taken out or skipped by the player, then the session was shared: it is the same session, so it stays out.
+        unwanted = data is not null && data.SessionId == d.SessionId && held?.RankId == rank
+            && (unwanted || (entry is { } x && (data.RemovedMapIds.Contains(x) || data.Queue.Any(q => q.Id == x && q.Status == MapStatus.Skipped))));
+        if (data is not null && !ReferenceEquals(d, data))
+        {
+            // Sharing keeps the maps and their ids. After rejoining, a new map can get the id of one only this PC had: forget those.
+            used.IntersectWith(shown.Queue.Select(e => e.Id));
+            if (shown.Queue.All(e => e.Id != entry)) entry = null;
+        }
+        if (entry is { } e && (held is null || held.RankId != rank))
+        {
+            used.Add(e);
+            entry = null;
+        }
+        if (held is null || held.RankId != rank || (!ReferenceEquals(d, data) && !unwanted)) (rank, byType) = (0, null);
+        data = d;
+    }
+
+    /// <summary>Without a running session: only notices that the map is gone, so the next one isn't taken for it later.</summary>
+    public void SeeOutside(TreasureRank? held)
+    {
+        if (held is not null && held.RankId == rank) return;
+        if (entry is { } e) used.Add(e);
+        (rank, byType, entry, unwanted) = (0, null, null, false);
+    }
+
+    public bool AllowAdd(TreasureLocation? location) =>
+        rank == 0 || (byType is { } id && location is not null && shown!.Queue.Any(e => e.Id == id && e.Status != MapStatus.Skipped));
+
+    public void Done(TreasureRank held, AutoFillResult result)
+    {
+        if (rank == 0) byType = result.Action == AutoFillAction.None ? result.Entry?.Id : null;
+        else if (result.Action == AutoFillAction.Added) byType = null;
+        rank = held.RankId;
+        if (result.Entry is { } e) (entry, unwanted) = (e.Id, false);
+    }
+}
+
+/// <summary>
 /// Keeps the local player's own map in the queue without manual entry. Called repeatedly (about once a second) with what
 /// the game currently shows; it is idempotent, so repeated calls with the same input change nothing.
 ///
@@ -31,13 +93,14 @@ public static class MapAutoFill
     public static AutoFillResult OnMapHeld(SessionEngine engine, string owner, TreasureRank rank, TreasureLocation? location, string actor, bool allowAdd = true) =>
         OnMapHeld(engine.Data, new LocalSessionActions(engine, () => actor), owner, rank, location, allowAdd);
 
-    public static AutoFillResult OnMapHeld(SessionData data, ISessionActions actions, string owner, TreasureRank rank, TreasureLocation? location, bool allowAdd = true)
+    public static AutoFillResult OnMapHeld(SessionData data, ISessionActions actions, string owner, TreasureRank rank, TreasureLocation? location, bool allowAdd = true, IReadOnlySet<Guid>? used = null)
     {
         if (data.State is SessionState.Idle or SessionState.SessionCompleted) return new(AutoFillAction.None, null, "");
         if (location is { Confidence: LocationConfidence.Unknown }) location = null;
 
         var mine = data.Queue
-            .Where(e => !e.IsFinished && e.RankId == rank.RankId && string.Equals(e.Owner, owner, StringComparison.Ordinal))
+            .Where(e => !e.IsFinished && e.RankId == rank.RankId && string.Equals(e.Owner, owner, StringComparison.Ordinal) && used?.Contains(e.Id) != true)
+            .OrderByDescending(e => e.Id == data.CurrentEntryId) // the one the party is waiting for, not just the first in the list
             .ToList();
 
         if (location is null)
@@ -92,13 +155,18 @@ public static class MapAutoFill
 
     /// <summary>
     /// Id for the owner's next map of this type: the same on every try, so a map added twice before the relay answered
-    /// (or by a reload) is one map. Changes once that map is finished, so the owner's next map of the type is a new one.
+    /// (or by a reload) is one map. Never the id of a map that is or was in the queue, so the owner's next map of the type
+    /// is a new one (the relay refuses an id it has seen before, even after the map was removed).
     /// </summary>
     public static Guid MapId(SessionData data, string owner, uint rankId)
     {
         var finished = data.Queue.Count(e => e.IsFinished && e.RankId == rankId && e.Owner == owner);
-        var bytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{data.SessionId:N}|{owner}|{rankId}|{finished}"));
-        return new Guid(bytes.AsSpan(0, 16));
+        for (var n = finished; ; n++)
+        {
+            var bytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{data.SessionId:N}|{owner}|{rankId}|{n}"));
+            var id = new Guid(bytes.AsSpan(0, 16));
+            if (!data.RemovedMapIds.Contains(id) && data.Queue.All(e => e.Id != id)) return id;
+        }
     }
 
     private static bool SameSpot(TreasureLocation? a, TreasureLocation b) =>

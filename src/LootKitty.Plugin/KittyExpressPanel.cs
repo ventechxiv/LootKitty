@@ -31,7 +31,7 @@ internal sealed class KittyExpressPanel(SessionController sessions, KittyExpress
         if (dest.Location is not { } loc)
         {
             Theme.Heading($"{dest.Owner}'s {dest.MapType}");
-            Theme.Hint($"Location not known yet. {dest.Owner} can open the map from Key Items (it fills in automatically on their LootKitty), or add the spot by hand on the Map Queue tab.");
+            Theme.Hint($"Location not known yet. {dest.Owner} can open the map from Key Items (it fills in automatically on their LootKitty), or the host can set the spot on the Map Queue tab: choose the owner, map type, zone and spot under Add a map.");
             return;
         }
 

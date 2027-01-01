@@ -24,6 +24,7 @@ public sealed class LostKittyTracker(TimeProvider clock, LostKittyOptions? optio
     private readonly Dictionary<string, MemberState> members = new(StringComparer.Ordinal);
     private readonly HashSet<(string, int, IncidentKind)> raised = [];
     private int revision = int.MinValue;
+    private Guid session;
     private DateTimeOffset destinationChangedUtc;
     private bool lostDetectionActive;
 
@@ -34,6 +35,12 @@ public sealed class LostKittyTracker(TimeProvider clock, LostKittyOptions? optio
     public TravelBoard Evaluate(TravelContext ctx, IReadOnlyList<MemberInput> input)
     {
         var now = clock.GetUtcNow();
+        if (ctx.SessionId != session)
+        {
+            session = ctx.SessionId;
+            raised.Clear();
+            revision = int.MinValue;
+        }
         if (ctx.DestinationRevision != revision)
         {
             revision = ctx.DestinationRevision;

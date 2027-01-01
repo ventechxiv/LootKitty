@@ -70,7 +70,7 @@ internal sealed unsafe class CapabilityProbe(
     private IReadOnlyList<ProbeLine> Finish(List<ProbeLine> lines)
     {
         Last = lines;
-        LastRunUtc = DateTimeOffset.UtcNow;
+        LastRunUtc = Steady.Clock.GetUtcNow();
         var text = AsText();
         // Keep every run: appended to probe-log.txt in the plugin's config folder and to dalamud.log.
         try

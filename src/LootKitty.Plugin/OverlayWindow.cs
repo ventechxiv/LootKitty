@@ -88,7 +88,7 @@ internal sealed class OverlayWindow : Window
             if (ImGui.SmallButton("Open LootKitty")) openMain();
             return;
         }
-        var now = DateTimeOffset.UtcNow;
+        var now = sessions.Now;
         var mode = OverlayModes.For(engine.Data, now);
         DrawHeader(engine, mode);
         ImGui.Separator();
@@ -147,7 +147,7 @@ internal sealed class OverlayWindow : Window
         var doorsOpened = engine.Data.Decisions.Count(d => !d.Cancelled && d.MapId == cur.Id && d.Result == Core.Dungeon.DecisionResult.Success);
         if (doorsOpened > 0) ImGui.TextUnformatted($"Doors opened on this map: {doorsOpened}");
         var total = engine.Data.Queue.Count;
-        ImGui.TextUnformatted($"Session: map {engine.CompletedCount + 1} of {total}");
+        ImGui.TextUnformatted($"Session: map {Math.Min(engine.CompletedCount + 1, total)} of {total}");
         if (!settings.ReducedAnimation && total > 0) ImGui.ProgressBar((float)engine.CompletedCount / total, new Vector2(-1, 6), "");
         DrawMapLoot(engine, cur);
     }
